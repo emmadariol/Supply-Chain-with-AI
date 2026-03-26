@@ -197,3 +197,5 @@ with st.expander("View Financial Impact"):
     total_cost = transparent_cost_proxy(pair_demand, hold_cost, penalty_cost)
     st.write(f"**Baseline Total Cost:** €{total_cost:,.2f}")
     st.caption(f"(Calculated with €{hold_cost} holding/unit/day and €{penalty_cost} stockout penalty)")
+
+
