@@ -14,6 +14,7 @@ from src.feature_engineering import compute_demand_features
 from src.policy_adaptive import recommend_policy
 from src.demo_helpers import selector_options, plot_policy_comparison
 from src.metrics import (
+    run_monte_carlo_simulation,
     stockout_rate,
     total_unmet_demand,
     average_inventory,
@@ -184,3 +185,17 @@ with d_col2:
 with st.expander(" View Financial Impact"):
     total_cost = transparent_cost_proxy(pair_demand, 0.01, 1.0)
     st.write(f"**Baseline Total Cost:** €{total_cost:,.2f}")
+
+with st.expander(" Advanced Uncertainty Analysis (Monte Carlo)"):
+    prob, ci = run_monte_carlo_simulation(
+        avg_demand_val, 
+        demand_stats['demand_std_qty'].iloc[0], 
+        rec_row["recommended_reorder_point_units"],
+        rec_row["recommended_safety_stock_units"]
+    )
+    
+    c1, c2 = st.columns(2)
+    c1.metric("Simulated Stockout Risk", f"{prob:.1%}")
+    c2.write(f"**95% Confidence Interval:** Demand will likely fall between **{ci[0]:.0f}** and **{ci[1]:.0f}** units.")
+    
+    st.caption("This simulation runs 1,000 'Virtual Months' to stress-test the recommended policy against random demand spikes.")

@@ -1,4 +1,6 @@
 import pandas as pd
+import numpy as np
+
 
 
 def stockout_rate(daily_demand: pd.DataFrame) -> float:
@@ -80,3 +82,19 @@ def calculate_confidence_score(daily_demand: pd.DataFrame) -> tuple[float, str]:
         if zero_rate > 0.8:
             return 0.6, "MEDIUM (Highly Intermittent)"
         return 1.0, "HIGH"
+ 
+
+
+def run_monte_carlo_simulation(avg_demand, std_dev, r_point, s_stock, iterations=1000):
+    """Simulates 1000 paths to find the probability of stockout."""
+    # Generate 1000 random demand scenarios based on historical stats
+    simulated_demand = np.random.normal(avg_demand, std_dev, iterations)
+    
+    # A stockout occurs if demand exceeds (Current Inventory + Safety Stock)
+    # For a simple check, we compare against the Reorder Point logic
+    stockouts = np.sum(simulated_demand > r_point)
+    
+    prob_of_stockout = (stockouts / iterations)
+    conf_interval = np.percentile(simulated_demand, [5, 95])
+    
+    return prob_of_stockout, conf_interval
