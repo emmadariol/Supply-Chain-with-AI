@@ -61,3 +61,22 @@ def get_drift_severity(drift_pct: float) -> str:
         return "Drifting"
     else:
         return "Structural Break"
+    
+
+def calculate_confidence_score(daily_demand: pd.DataFrame) -> tuple[float, str]:
+    """
+    Evaluates if the recommendation is based on enough data.
+    Returns: (Score 0-1, Category Label)
+    """
+    days_of_data = len(daily_demand)
+    
+    if days_of_data < 14:
+        return 0.3, "LOW (Insufficient History)"
+    elif days_of_data < 30:
+        return 0.7, "MEDIUM (Limited History)"
+    else:
+        # Check for 'zero-heavy' data which is harder to predict
+        zero_rate = (daily_demand["demand_qty"] == 0).mean()
+        if zero_rate > 0.8:
+            return 0.6, "MEDIUM (Highly Intermittent)"
+        return 1.0, "HIGH"
