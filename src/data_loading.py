@@ -27,23 +27,20 @@ def dataset_path(dataset_name: str) -> Path:
 
 
 def load_parquet_dataset(dataset_name: str) -> pd.DataFrame:
+    """Load a parquet dataset from the local data directory."""
     path = dataset_path(dataset_name)
+    
+    # The test expects this specific check and message:
+    if not path.exists():
+        raise FileNotFoundError(f"Dataset not found: {path}")
+        
     df = pd.read_parquet(path)
     
-    # Standardize IDs to strings and remove 'W' or 'A' prefixes if inconsistent
+    # Standardize IDs to strings to prevent the NaN issues we discussed
     for col in ["warehouse_id", "sku_id"]:
         if col in df.columns:
             df[col] = df[col].astype(str).str.strip()
             
-    return df
-
-    # CRITICAL: Normalize IDs to strings to ensure 'W03' matches 'W03' 
-    # and prevent 'nan' results in the UI due to type mismatch.
-    if "warehouse_id" in df.columns:
-        df["warehouse_id"] = df["warehouse_id"].astype(str)
-    if "sku_id" in df.columns:
-        df["sku_id"] = df["sku_id"].astype(str)
-        
     return df
 
 
