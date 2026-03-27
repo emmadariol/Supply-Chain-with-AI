@@ -166,6 +166,11 @@ def recommend_policy_by_cost_proxy(
                 "recommended_safety_stock_units": float(best_candidate["recommended_safety_stock_units"]),
                 "selected_service_level": best_candidate["candidate_service_level"],
                 "selected_restore_gap_days": best_candidate["candidate_restore_gap_days"],
+                "baseline_service_cost": float(baseline_costs["service_cost"]),
+                "baseline_holding_cost": float(baseline_costs["holding_cost"]),
+                "baseline_perishability_risk_cost": float(baseline_costs["perishability_risk_cost"]),
+                "baseline_redistribution_cost": float(baseline_costs["redistribution_cost"]),
+                "baseline_warehouse_isolation_factor": float(baseline_costs["warehouse_isolation_factor"]),
                 "baseline_total_cost_proxy": float(baseline_costs["total_cost_proxy"]),
                 "recommended_total_cost_proxy": float(best_candidate["total_cost_proxy"]),
                 "expected_total_cost_proxy_improvement": float(
@@ -175,6 +180,7 @@ def recommend_policy_by_cost_proxy(
                 "recommended_holding_cost": float(best_candidate["holding_cost"]),
                 "recommended_perishability_risk_cost": float(best_candidate["perishability_risk_cost"]),
                 "recommended_redistribution_cost": float(best_candidate["redistribution_cost"]),
+                "recommended_warehouse_isolation_factor": float(best_candidate["warehouse_isolation_factor"]),
             }
         )
 
