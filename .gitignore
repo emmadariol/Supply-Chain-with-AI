@@ -225,3 +225,4 @@ outputs/tables/*
 *.feather
 *.pickle
 *.joblib
+.DS_Store

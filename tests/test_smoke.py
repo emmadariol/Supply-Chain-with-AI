@@ -19,6 +19,7 @@ def test_dataset_availability_is_safe_without_local_files() -> None:
     assert availability["exists"].isin([True, False]).all()
 
 
-def test_missing_dataset_raises_clear_error() -> None:
+def test_missing_dataset_raises_clear_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(EXPECTED_DATASETS, "__missing_dataset__", "__missing_dataset__.parquet")
     with pytest.raises(FileNotFoundError, match="Dataset not found"):
-        load_parquet_dataset("daily_demand")
+        load_parquet_dataset("__missing_dataset__")
