@@ -20,7 +20,10 @@ from src.backtest import simulate_inventory_path
 from src.data_loading import load_parquet_dataset
 from src.demo_helpers import plot_policy_comparison, selector_options
 from src.metrics import CostProxyConfig
-from src.policy_adaptive import PolicySearchConfig, recommend_policy_by_cost_proxy
+from src.policy_adaptive import (
+    PolicySearchConfig,
+    recommend_policy_by_cost_proxy,
+)
 from src.preprocessing import build_pair_level_panel, clean_daily_demand, normalize_policy_config
 
 st.set_page_config(page_title="Policy Explorer", layout="wide")
@@ -237,7 +240,7 @@ def compute_recommendations(
     search_config = PolicySearchConfig(
         service_levels=(forced_service_level,) if forced_service_level else (0.90, 0.95, 0.975, 0.99)
     )
-    
+
     return recommend_policy_by_cost_proxy(
         pair_level_panel=pair_level_panel,
         search_config=search_config,
@@ -264,6 +267,7 @@ except Exception as exc:
 
 pair_level_panel = project_data["pair_level_panel"]
 daily_demand_clean = project_data["daily_demand_clean"]
+warehouse_distances = project_data["warehouse_distances"]
 
 st.title("Policy Explorer")
 st.caption("Hybrid inventory policy optimization with service, holding, perishability, and redistribution costs")
