@@ -27,41 +27,54 @@ st.set_page_config(page_title="Policy Explorer", layout="wide")
 
 def display_savings_dashboard(selected_row: pd.Series):
     """
-    Displays the financial impact of switching from baseline to adaptive policy.
+    Displays the impact of switching from baseline to adaptive policy.
     """
-    st.write("### Financial Impact & Savings")
-    
-    # Extract values from the analysis panel
+    st.write("### Cost Proxy Summary")
+
     baseline_cost = selected_row["baseline_total_cost_proxy"]
     recommended_cost = selected_row["recommended_total_cost_proxy"]
     improvement = selected_row["expected_total_cost_proxy_improvement"]
-    
-    # Calculate percentage improvement
+    active_days = max(float(selected_row.get("active_days", 1.0) or 1.0), 1.0)
+
     improvement_pct = (improvement / baseline_cost) * 100 if baseline_cost > 0 else 0
-    
-    # Create metric columns
-    col1, col2, col3 = st.columns(3)
-    
+    baseline_per_day = baseline_cost / active_days
+    recommended_per_day = recommended_cost / active_days
+    improvement_per_day = improvement / active_days
+
+    st.caption(
+        "These values are cost proxy points, not literal EUR. They are meant for policy comparison only."
+    )
+
+    col1, col2, col3, col4 = st.columns(4)
+
     col1.metric(
-        label="Baseline Total Cost", 
-        value=f"€{baseline_cost:,.2f}"
+        label="Baseline Cost Proxy",
+        value=f"{baseline_cost:,.0f}",
     )
-    
+
     col2.metric(
-        label="Optimized Total Cost", 
-        value=f"€{recommended_cost:,.2f}",
-        delta=f"-{improvement_pct:.1f}% Cost",
-        delta_color="normal" 
+        label="Recommended Cost Proxy",
+        value=f"{recommended_cost:,.0f}",
+        delta=f"-{improvement_pct:.1f}%",
+        delta_color="normal",
     )
-    
+
     col3.metric(
-        label="Total Potential Savings", 
-        value=f"€{improvement:,.2f}",
-        help="Reduction in combined holding, stockout, perishability, and redistribution costs."
+        label="Improvement",
+        value=f"{improvement:,.0f}",
+        help="Reduction in combined service, holding, perishability, and redistribution proxy costs.",
+    )
+    col4.metric(
+        label="Improvement / Active Day",
+        value=f"{improvement_per_day:,.1f}",
+        help="Proxy improvement normalized by the number of active days for this warehouse-SKU pair.",
     )
 
     if improvement > 0:
-        st.success(f"Applying this policy for {selected_row['sku_id']} is expected to save €{improvement:,.2f} over the analyzed period.")
+        st.success(
+            f"Applying this policy for {selected_row['sku_id']} is expected to improve the cost proxy by "
+            f"{improvement:,.0f} points, or about {improvement_per_day:,.1f} per active day."
+        )
     else:
         st.info("The current baseline is already near-optimal for this specific pair.")
 
@@ -93,7 +106,7 @@ def plot_cost_breakdown(
         barmode="group",
         height=340,
         margin=dict(l=20, r=20, t=30, b=20),
-        yaxis_title="Cost Proxy",
+        yaxis_title="Cost Proxy Points",
     )
     return fig
 
@@ -112,6 +125,44 @@ def plot_inventory_replay(sim_df: pd.DataFrame, pair_history: pd.DataFrame) -> g
     if not stockout_days.empty:
         fig.add_trace(go.Scatter(x=stockout_days["date"], y=stockout_days["sim_stock_qty"], name="Stockout", mode="markers", marker=dict(color="red", size=8, symbol="x")))
     
+    fig.update_layout(height=360, margin=dict(l=20, r=20, t=30, b=20), hovermode="x unified", yaxis_title="Units")
+    return fig
+
+
+def plot_observed_inventory(pair_history: pd.DataFrame) -> go.Figure:
+    plot_df = pair_history.sort_values("day_index")
+
+    fig = go.Figure()
+    fig.add_trace(
+        go.Scatter(
+            x=plot_df["date"],
+            y=plot_df["stock_qty"],
+            name="Observed stock",
+            line=dict(color="#1f77b4"),
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=plot_df["date"],
+            y=plot_df["demand_qty"].fillna(0),
+            name="Demand",
+            line=dict(color="#7f7f7f", dash="dot"),
+            opacity=0.6,
+        )
+    )
+
+    stockout_days = plot_df.loc[plot_df["stockout_flag"].fillna(False).astype(bool)]
+    if not stockout_days.empty:
+        fig.add_trace(
+            go.Scatter(
+                x=stockout_days["date"],
+                y=stockout_days["stock_qty"],
+                name="Observed stockout",
+                mode="markers",
+                marker=dict(color="red", size=8, symbol="x"),
+            )
+        )
+
     fig.update_layout(height=360, margin=dict(l=20, r=20, t=30, b=20), hovermode="x unified", yaxis_title="Units")
     return fig
 
@@ -215,11 +266,12 @@ target_service_level = st.sidebar.slider(
 
 st.sidebar.header("Policy Objective")
 stockout_penalty_multiplier = st.sidebar.slider(
-    "Stockout penalty multiplier", 
-    min_value=1.0, 
-    max_value=200.0, # Increased range
-    value=50.0,      
-    step=5.0
+    "Stockout penalty multiplier",
+    min_value=1.0,
+    max_value=200.0,
+    value=10.0,
+    step=5.0,
+    help="Relative weight of unmet demand in the cost proxy. This is not a literal euro penalty.",
 )
 holding_rate_per_day = st.sidebar.slider("Holding rate per day", 0.0005, 0.01, 0.002, 0.0005, format="%.4f")
 perishability_base_weight = st.sidebar.slider("Perishability base weight", 5.0, 60.0, 30.0, 1.0)
@@ -260,10 +312,8 @@ pair_history = daily_demand_clean.loc[
     (daily_demand_clean["warehouse_id"] == selected_wh) & (daily_demand_clean["sku_id"] == selected_sku)
 ].copy()
 
-baseline_policy = build_policy_frame(selected_row, "reorder_point_units", "safety_stock_units")
 recommended_policy = build_policy_frame(selected_row, "recommended_reorder_point_units", "recommended_safety_stock_units")
 
-baseline_sim = simulate_inventory_path(pair_history, baseline_policy)
 recommended_sim = simulate_inventory_path(pair_history, recommended_policy)
 
 # Contextual metrics
@@ -276,36 +326,44 @@ context_cols[3].metric("Median inbound distance", f"{selected_row['inbound_dista
 st.write("### Policy comparison")
 policy_cols = st.columns(2)
 with policy_cols[0]:
-    st.plotly_chart(plot_policy_comparison(selected_row["safety_stock_units"], selected_row["recommended_safety_stock_units"], "Safety stock target"), use_container_width=True)
+    st.plotly_chart(plot_policy_comparison(selected_row["safety_stock_units"], selected_row["recommended_safety_stock_units"], "Safety stock target"), width="stretch")
 with policy_cols[1]:
-    st.plotly_chart(plot_policy_comparison(selected_row["reorder_point_units"], selected_row["recommended_reorder_point_units"], "Reorder trigger"), use_container_width=True)
+    st.plotly_chart(plot_policy_comparison(selected_row["reorder_point_units"], selected_row["recommended_reorder_point_units"], "Reorder trigger"), width="stretch")
 
 st.write("### Cost breakdown")
-st.plotly_chart(plot_cost_breakdown(selected_row, selected_row), use_container_width=True)
+st.plotly_chart(plot_cost_breakdown(selected_row, selected_row), width="stretch")
 
 st.write("### Inventory replay")
 sim_cols = st.columns(2)
 with sim_cols[0]:
-    st.caption("Baseline policy replay")
-    # Add key="baseline_chart"
-    st.plotly_chart(plot_inventory_replay(baseline_sim, pair_history), use_container_width=True, key="baseline_chart") 
+    st.caption("Observed historical stock")
+    st.plotly_chart(plot_observed_inventory(pair_history), width="stretch", key="baseline_chart")
 with sim_cols[1]:
     st.caption("Recommended policy replay")
-    # Add key="recommended_chart"
-    st.plotly_chart(plot_inventory_replay(recommended_sim, pair_history), use_container_width=True, key="recommended_chart")
+    st.plotly_chart(plot_inventory_replay(recommended_sim, pair_history), width="stretch", key="recommended_chart")
 
 
 
 st.write("### Monte Carlo Risk Simulation")
-st.caption("Simulating 1,000 random demand scenarios based on historical volatility.")
+st.caption("Approximate short-horizon stress test based on daily demand draws and trigger-to-target policy logic.")
+
+monte_carlo_horizon_days = st.slider(
+    "Monte Carlo horizon (days)",
+    min_value=7,
+    max_value=30,
+    value=14,
+    step=1,
+)
 
 if st.button("Run Monte Carlo Analysis"):
     # Run simulation for the recommended policy
     prob, paths = run_monte_carlo_simulation(
-        avg_demand=selected_row["avg_demand_qty"] * selected_row["inbound_lead_time_days_median"],
-        std_dev=selected_row["demand_std_qty"] * np.sqrt(selected_row["inbound_lead_time_days_median"]),
+        avg_demand=selected_row["avg_demand_qty"],
+        std_dev=selected_row["demand_std_qty"],
         r_point=selected_row["recommended_reorder_point_units"],
-        s_stock=selected_row["recommended_safety_stock_units"]
+        s_stock=selected_row["recommended_safety_stock_units"],
+        lead_time_days=selected_row["inbound_lead_time_days_median"],
+        horizon_days=monte_carlo_horizon_days,
     )
     
     m_col1, m_col2 = st.columns([1, 2])
@@ -318,10 +376,12 @@ if st.button("Run Monte Carlo Analysis"):
             st.success("Policy is robust against simulated volatility.")
             
     with m_col2:
-        # Plot the distribution of simulated demand vs the Reorder Point
-        fig = ff.create_distplot([paths], ["Simulated Demand"], show_hist=True, show_rug=False)
-        fig.add_vline(x=selected_row["recommended_reorder_point_units"], 
-                      line_dash="dash", line_color="red", 
-                      annotation_text="Reorder Point")
+        fig = ff.create_distplot([paths], ["Ending Inventory"], show_hist=True, show_rug=False)
+        fig.add_vline(
+            x=0.0,
+            line_dash="dash",
+            line_color="red",
+            annotation_text="Zero stock",
+        )
         fig.update_layout(height=300, margin=dict(l=20, r=20, t=30, b=20))
-        st.plotly_chart(fig, use_container_width=True)
+        st.plotly_chart(fig, width="stretch")
