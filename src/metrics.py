@@ -274,10 +274,33 @@ def calculate_confidence_score(daily_demand: pd.DataFrame) -> tuple[float, str]:
     return 1.0, "HIGH"
 
 
-def run_monte_carlo_simulation(avg_demand, std_dev, r_point, s_stock, iterations=1000):
-    """Simulates demand paths to estimate stockout probability."""
+import numpy as np
+import pandas as pd
+
+def run_monte_carlo_simulation(
+    avg_demand: float, 
+    std_dev: float, 
+    r_point: float, 
+    s_stock: float, 
+    iterations: int = 1000
+) -> tuple[float, list[float]]:
+    """
+    Simulates demand paths to estimate stockout probability.
+    
+    Returns:
+        prob_of_stockout: The percentage of iterations where demand exceeded the ROP.
+        simulated_paths: The raw demand values for distribution plotting.
+    """
+    if avg_demand <= 0:
+        return 0.0, [0.0] * iterations
+
+    # Generate random demand following a normal distribution
+    # Ensuring demand is never negative
     simulated_demand = np.random.normal(avg_demand, std_dev, iterations)
+    simulated_demand = np.maximum(simulated_demand, 0)
+    
+    # A stockout occurs if simulated demand during the period exceeds the ROP
     stockouts = np.sum(simulated_demand > r_point)
     prob_of_stockout = stockouts / iterations
-    conf_interval = np.percentile(simulated_demand, [5, 95])
-    return prob_of_stockout, conf_interval
+    
+    return float(prob_of_stockout), simulated_demand.tolist()

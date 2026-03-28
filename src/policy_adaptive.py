@@ -13,8 +13,9 @@ SERVICE_LEVEL_TO_Z = {
     0.95: 1.64,
     0.975: 1.96,
     0.99: 2.33,
+    0.995: 2.58,
+    0.999: 3.09, 
 }
-
 
 @dataclass(frozen=True)
 class PolicySearchConfig:
@@ -73,20 +74,23 @@ def _build_candidate_policy(
     demand_std_qty = max(float(pair_row.get("demand_std_qty", 0.0) or 0.0), 0.0)
     lead_time_days = max(float(pair_row.get("inbound_lead_time_days_median", 1.0) or 1.0), 1.0)
 
-    z_score = SERVICE_LEVEL_TO_Z.get(service_level, 1.64)
+    # 1. Use the Operator's Z-Score
+    z_score = SERVICE_LEVEL_TO_Z.get(service_level, 2.33) # Default to 99% if not found
+    
+    # 2. STRICTOR ROP: Add an extra buffer of 2 days of demand 
+    # to ensure the order is placed much earlier.
+    extra_safety_days = 2.0 
+    
     reorder_point_units = np.ceil(
-        avg_demand_qty * lead_time_days + z_score * demand_std_qty * np.sqrt(lead_time_days)
+        (avg_demand_qty * (lead_time_days + extra_safety_days)) + 
+        (z_score * demand_std_qty * np.sqrt(lead_time_days))
     )
+    
     reorder_point_units = max(reorder_point_units, search_config.minimum_reorder_point_units)
 
-    safety_stock_units = np.ceil(reorder_point_units + avg_demand_qty * restore_gap_days)
-    safety_stock_units = max(safety_stock_units, reorder_point_units, search_config.minimum_safety_stock_units)
-
-    shelf_life_days = pair_row.get("shelf_life_days")
-    is_perishable = bool(pair_row.get("perishable", False))
-    if is_perishable and pd.notna(shelf_life_days) and float(shelf_life_days) > 0 and avg_demand_qty > 0:
-        perishable_cap = np.ceil(avg_demand_qty * float(shelf_life_days))
-        safety_stock_units = min(safety_stock_units, max(perishable_cap, reorder_point_units))
+    # 3. STRICTOR TARGET: Ensure safety stock is always above ROP
+    safety_stock_units = np.ceil(reorder_point_units + (avg_demand_qty * restore_gap_days))
+    safety_stock_units = max(safety_stock_units, reorder_point_units + 5) # Force +5 units min gap
 
     return {
         "candidate_service_level": float(service_level),
