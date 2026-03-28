@@ -62,6 +62,79 @@ def implied_cycle_service_level(
     return float(NormalDist().cdf(z_value))
 
 
+def recommend_production_posture(
+    pair_row: pd.Series | dict,
+    recommended_reorder_point_units: float,
+    recommended_safety_stock_units: float,
+) -> dict[str, float | str]:
+    """
+    Rule-based production decision layer on top of the inventory policy.
+    """
+    row = pair_row if isinstance(pair_row, dict) else pair_row.to_dict()
+
+    avg_demand_qty = max(float(row.get("avg_demand_qty", 0.0) or 0.0), 0.0)
+    avg_stock_qty = max(float(row.get("avg_stock_qty", 0.0) or 0.0), 0.0)
+    avg_production_qty = max(float(row.get("avg_production_qty", 0.0) or 0.0), 0.0)
+    configured_production_rate = max(float(row.get("production_rate_per_day", 0.0) or 0.0), 0.0)
+    stockout_rate = max(float(row.get("stockout_rate", 0.0) or 0.0), 0.0)
+    total_shipped_to_network_qty = max(float(row.get("total_shipped_to_network_qty", 0.0) or 0.0), 0.0)
+    total_production_qty = max(float(row.get("total_production_qty", 0.0) or 0.0), 0.0)
+
+    effective_production_rate = avg_production_qty if avg_production_qty > 0 else configured_production_rate
+    network_absorption_share = (
+        total_shipped_to_network_qty / total_production_qty if total_production_qty > 0 else 0.0
+    )
+    target_stock = max(float(recommended_safety_stock_units), 1.0)
+    overstock_ratio = avg_stock_qty / target_stock
+    production_coverage = (
+        effective_production_rate / avg_demand_qty if avg_demand_qty > 0 else (1.0 if effective_production_rate == 0 else float("inf"))
+    )
+
+    if effective_production_rate <= 0:
+        return {
+            "production_posture": "no_local_production",
+            "recommended_production_rate_per_day": 0.0,
+            "production_posture_reason": "This pair is not produced locally, so the recommendation stays on inventory and network supply only.",
+        }
+
+    if (
+        overstock_ratio >= 3.0
+        and production_coverage > 1.2
+        and network_absorption_share < 0.05
+        and stockout_rate < 0.02
+    ):
+        return {
+            "production_posture": "pause_local_production",
+            "recommended_production_rate_per_day": 0.0,
+            "production_posture_reason": "Observed stock is far above target, production exceeds demand, and the excess is not being redistributed.",
+        }
+
+    if (
+        overstock_ratio >= 1.5
+        and production_coverage > 1.05
+        and network_absorption_share < 0.10
+        and stockout_rate < 0.05
+    ):
+        return {
+            "production_posture": "reduce_local_production",
+            "recommended_production_rate_per_day": float(np.ceil(avg_demand_qty)),
+            "production_posture_reason": "Inventory is above target and local production is running ahead of demand without meaningful network absorption.",
+        }
+
+    if stockout_rate > 0.10 and production_coverage < 0.9:
+        return {
+            "production_posture": "increase_local_production",
+            "recommended_production_rate_per_day": float(np.ceil(max(avg_demand_qty, effective_production_rate * 1.15))),
+            "production_posture_reason": "Frequent stockouts suggest local production is too low relative to observed demand.",
+        }
+
+    return {
+        "production_posture": "maintain_local_production",
+        "recommended_production_rate_per_day": float(np.ceil(effective_production_rate)),
+        "production_posture_reason": "Current production is broadly aligned with the recommended inventory posture.",
+    }
+
+
 def recommend_policy(
     demand_features: pd.DataFrame,
     lead_times: pd.DataFrame,
@@ -301,6 +374,11 @@ def recommend_policy_by_cost_proxy(
                 "recommended_perishability_risk_cost": float(best_candidate["perishability_risk_cost"]),
                 "recommended_redistribution_cost": float(best_candidate["redistribution_cost"]),
                 "recommended_warehouse_isolation_factor": float(best_candidate["warehouse_isolation_factor"]),
+                **recommend_production_posture(
+                    pair_row=pair_row,
+                    recommended_reorder_point_units=float(best_candidate["recommended_reorder_point_units"]),
+                    recommended_safety_stock_units=float(best_candidate["recommended_safety_stock_units"]),
+                ),
             }
         )
 

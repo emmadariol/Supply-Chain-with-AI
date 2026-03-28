@@ -102,6 +102,10 @@ def build_pair_level_panel(
             avg_demand_qty=("demand_qty", "mean"),
             demand_std_qty=("demand_qty", "std"),
             total_demand_qty=("demand_qty", "sum"),
+            avg_production_qty=("production_qty", "mean"),
+            total_production_qty=("production_qty", "sum"),
+            total_received_qty=("received_qty", "sum"),
+            total_shipped_to_network_qty=("shipped_to_network_qty", "sum"),
             zero_demand_share=("demand_qty", lambda s: s.fillna(0).eq(0).mean()),
             avg_stock_qty=("stock_qty", "mean"),
             stockout_rate=("stockout_flag", "mean"),
@@ -115,6 +119,10 @@ def build_pair_level_panel(
     )
 
     pair_panel["demand_std_qty"] = pair_panel["demand_std_qty"].fillna(0)
+    pair_panel["avg_production_qty"] = pair_panel["avg_production_qty"].fillna(0)
+    pair_panel["total_production_qty"] = pair_panel["total_production_qty"].fillna(0)
+    pair_panel["total_received_qty"] = pair_panel["total_received_qty"].fillna(0)
+    pair_panel["total_shipped_to_network_qty"] = pair_panel["total_shipped_to_network_qty"].fillna(0)
     pair_panel["fill_rate_proxy"] = 1 - (
         pair_panel["total_unmet_demand_qty"] / pair_panel["total_demand_qty"].replace(0, pd.NA)
     )

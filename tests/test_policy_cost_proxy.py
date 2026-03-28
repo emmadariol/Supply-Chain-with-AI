@@ -5,6 +5,7 @@ from src.backtest import simulate_inventory_path
 from src.policy_adaptive import (
     PolicySearchConfig,
     implied_cycle_service_level,
+    recommend_production_posture,
     recommend_policy_by_cost_proxy,
     service_level_to_z,
 )
@@ -67,6 +68,8 @@ def test_recommend_policy_by_cost_proxy_returns_expected_columns() -> None:
     assert "selected_baseline_scale_factor" in recommendations.columns
     assert "recommended_implied_service_level" in recommendations.columns
     assert "meets_required_service_level" in recommendations.columns
+    assert "production_posture" in recommendations.columns
+    assert "recommended_production_rate_per_day" in recommendations.columns
     assert recommendations.loc[0, "recommended_safety_stock_units"] >= recommendations.loc[0, "recommended_reorder_point_units"]
 
 
@@ -194,6 +197,48 @@ def test_transfer_dependency_drops_to_zero_when_local_production_covers_demand()
 
     assert costs["transfer_dependency_factor"] == 0.0
     assert costs["redistribution_cost"] == 0.0
+
+
+def test_recommend_production_posture_can_pause_local_production() -> None:
+    decision = recommend_production_posture(
+        pair_row=pd.Series(
+            {
+                "avg_demand_qty": 5.0,
+                "avg_stock_qty": 500.0,
+                "avg_production_qty": 15.0,
+                "production_rate_per_day": 15.0,
+                "stockout_rate": 0.0,
+                "total_shipped_to_network_qty": 0.0,
+                "total_production_qty": 1500.0,
+            }
+        ),
+        recommended_reorder_point_units=20.0,
+        recommended_safety_stock_units=40.0,
+    )
+
+    assert decision["production_posture"] == "pause_local_production"
+    assert decision["recommended_production_rate_per_day"] == 0.0
+
+
+def test_recommend_production_posture_can_increase_local_production() -> None:
+    decision = recommend_production_posture(
+        pair_row=pd.Series(
+            {
+                "avg_demand_qty": 10.0,
+                "avg_stock_qty": 5.0,
+                "avg_production_qty": 4.0,
+                "production_rate_per_day": 4.0,
+                "stockout_rate": 0.2,
+                "total_shipped_to_network_qty": 0.0,
+                "total_production_qty": 400.0,
+            }
+        ),
+        recommended_reorder_point_units=15.0,
+        recommended_safety_stock_units=20.0,
+    )
+
+    assert decision["production_posture"] == "increase_local_production"
+    assert decision["recommended_production_rate_per_day"] >= 10.0
 
 
 def test_monte_carlo_rewards_higher_target_stock() -> None:

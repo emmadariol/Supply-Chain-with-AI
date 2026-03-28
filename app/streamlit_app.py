@@ -78,6 +78,22 @@ def display_savings_dashboard(selected_row: pd.Series):
     else:
         st.info("The current baseline is already near-optimal for this specific pair.")
 
+    st.write("### Production Posture")
+    prod_cols = st.columns(3)
+    prod_cols[0].metric(
+        "Current Production / Day",
+        f"{float(selected_row.get('avg_production_qty', selected_row.get('production_rate_per_day', 0.0)) or 0.0):.1f}",
+    )
+    prod_cols[1].metric(
+        "Recommended Production / Day",
+        f"{float(selected_row.get('recommended_production_rate_per_day', 0.0) or 0.0):.1f}",
+    )
+    prod_cols[2].metric(
+        "Production Posture",
+        str(selected_row.get("production_posture", "maintain_local_production")).replace("_", " ").title(),
+    )
+    st.caption(str(selected_row.get("production_posture_reason", "")))
+
 def plot_cost_breakdown(
     baseline_row: pd.Series,
     recommendation_row: pd.Series,
