@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from statistics import NormalDist
 
 import numpy as np
 import pandas as pd
@@ -20,9 +21,45 @@ SERVICE_LEVEL_TO_Z = {
 @dataclass(frozen=True)
 class PolicySearchConfig:
     service_levels: tuple[float, ...] = (0.90, 0.95, 0.975, 0.99)
-    restore_gap_days: tuple[float, ...] = (1.0, 2.0, 3.0, 5.0)
+    extra_safety_days: tuple[float, ...] = (0.0, 1.0, 2.0)
+    restore_gap_days: tuple[float, ...] = (0.0, 1.0, 2.0, 3.0, 5.0)
+    baseline_scale_factors: tuple[float, ...] = (0.75, 0.9, 1.0, 1.1, 1.25)
     minimum_reorder_point_units: int = 1
     minimum_safety_stock_units: int = 1
+
+
+def service_level_to_z(service_level: float) -> float:
+    """
+    Convert a service level into a Z-score with continuous interpolation.
+
+    This keeps slider-driven values like 0.98 meaningful instead of silently
+    falling back to the nearest hard-coded level.
+    """
+    service_level = float(service_level)
+    service_level = min(max(service_level, 0.5001), 0.9999)
+    return float(NormalDist().inv_cdf(service_level))
+
+
+def implied_cycle_service_level(
+    avg_demand_qty: float,
+    demand_std_qty: float,
+    lead_time_days: float,
+    reorder_point_units: float,
+) -> float:
+    """
+    Approximate cycle service level implied by the reorder point under a Normal approximation.
+    """
+    lead_time_days = max(float(lead_time_days), 1.0)
+    lead_time_mean = max(float(avg_demand_qty), 0.0) * lead_time_days
+    lead_time_std = max(float(demand_std_qty), 0.0) * np.sqrt(lead_time_days)
+
+    if lead_time_mean <= 0:
+        return 1.0
+    if lead_time_std <= 0:
+        return 1.0 if float(reorder_point_units) >= lead_time_mean else 0.0
+
+    z_value = (float(reorder_point_units) - lead_time_mean) / lead_time_std
+    return float(NormalDist().cdf(z_value))
 
 
 def recommend_policy(
@@ -31,7 +68,7 @@ def recommend_policy(
     service_level: float = 0.95,
 ) -> pd.DataFrame:
     """Compute a simple adaptive policy based on demand and lead time."""
-    z_score = SERVICE_LEVEL_TO_Z.get(service_level, 1.64)
+    z_score = service_level_to_z(service_level)
 
     lead_time_lookup = (
         lead_times.groupby("to_warehouse_id", dropna=False)["lead_time_days"]
@@ -67,6 +104,7 @@ def recommend_policy(
 def _build_candidate_policy(
     pair_row: pd.Series,
     service_level: float,
+    extra_safety_days: float,
     restore_gap_days: float,
     search_config: PolicySearchConfig,
 ) -> dict[str, float]:
@@ -74,27 +112,58 @@ def _build_candidate_policy(
     demand_std_qty = max(float(pair_row.get("demand_std_qty", 0.0) or 0.0), 0.0)
     lead_time_days = max(float(pair_row.get("inbound_lead_time_days_median", 1.0) or 1.0), 1.0)
 
-    # 1. Use the Operator's Z-Score
-    z_score = SERVICE_LEVEL_TO_Z.get(service_level, 2.33) # Default to 99% if not found
-    
-    # 2. STRICTOR ROP: Add an extra buffer of 2 days of demand 
-    # to ensure the order is placed much earlier.
-    extra_safety_days = 2.0 
-    
+    z_score = service_level_to_z(service_level)
+
     reorder_point_units = np.ceil(
-        (avg_demand_qty * (lead_time_days + extra_safety_days)) + 
+        (avg_demand_qty * (lead_time_days + extra_safety_days)) +
         (z_score * demand_std_qty * np.sqrt(lead_time_days))
     )
-    
     reorder_point_units = max(reorder_point_units, search_config.minimum_reorder_point_units)
 
-    # 3. STRICTOR TARGET: Ensure safety stock is always above ROP
     safety_stock_units = np.ceil(reorder_point_units + (avg_demand_qty * restore_gap_days))
-    safety_stock_units = max(safety_stock_units, reorder_point_units + 5) # Force +5 units min gap
+    safety_stock_units = max(
+        safety_stock_units,
+        reorder_point_units,
+        search_config.minimum_safety_stock_units,
+    )
 
     return {
         "candidate_service_level": float(service_level),
+        "candidate_extra_safety_days": float(extra_safety_days),
         "candidate_restore_gap_days": float(restore_gap_days),
+        "recommended_reorder_point_units": float(reorder_point_units),
+        "recommended_safety_stock_units": float(safety_stock_units),
+    }
+
+
+def _build_baseline_scaled_policy(
+    pair_row: pd.Series,
+    scale_factor: float,
+    search_config: PolicySearchConfig,
+) -> dict[str, float]:
+    baseline_reorder_point = max(float(pair_row.get("reorder_point_units", 0.0) or 0.0), 0.0)
+    baseline_safety_stock = max(float(pair_row.get("safety_stock_units", 0.0) or 0.0), baseline_reorder_point)
+    baseline_gap = max(baseline_safety_stock - baseline_reorder_point, 0.0)
+
+    reorder_point_units = max(
+        float(np.ceil(baseline_reorder_point * scale_factor)),
+        float(search_config.minimum_reorder_point_units),
+    )
+    scaled_gap_units = max(
+        float(np.ceil(baseline_gap * scale_factor)),
+        0.0,
+    )
+    safety_stock_units = max(
+        reorder_point_units + scaled_gap_units,
+        reorder_point_units,
+        float(search_config.minimum_safety_stock_units),
+    )
+
+    return {
+        "candidate_service_level": np.nan,
+        "candidate_extra_safety_days": np.nan,
+        "candidate_restore_gap_days": np.nan,
+        "candidate_baseline_scale_factor": float(scale_factor),
         "recommended_reorder_point_units": float(reorder_point_units),
         "recommended_safety_stock_units": float(safety_stock_units),
     }
@@ -115,6 +184,9 @@ def recommend_policy_by_cost_proxy(
         cost_config = CostProxyConfig()
 
     recommendations: list[dict[str, float | str]] = []
+    required_service_level = (
+        float(search_config.service_levels[0]) if len(search_config.service_levels) == 1 else None
+    )
 
     for _, pair_row in pair_level_panel.iterrows():
         baseline_costs = pair_policy_cost_components(
@@ -127,22 +199,35 @@ def recommend_policy_by_cost_proxy(
         candidates = [
             {
                 "candidate_service_level": np.nan,
+                "candidate_extra_safety_days": np.nan,
                 "candidate_restore_gap_days": np.nan,
+                "candidate_baseline_scale_factor": 1.0,
                 "recommended_reorder_point_units": float(pair_row.get("reorder_point_units", 0.0) or 0.0),
                 "recommended_safety_stock_units": float(pair_row.get("safety_stock_units", 0.0) or 0.0),
             }
         ]
 
-        for service_level in search_config.service_levels:
-            for restore_gap_days in search_config.restore_gap_days:
-                candidates.append(
-                    _build_candidate_policy(
-                        pair_row=pair_row,
-                        service_level=service_level,
-                        restore_gap_days=restore_gap_days,
-                        search_config=search_config,
-                    )
+        for scale_factor in search_config.baseline_scale_factors:
+            candidates.append(
+                _build_baseline_scaled_policy(
+                    pair_row=pair_row,
+                    scale_factor=scale_factor,
+                    search_config=search_config,
                 )
+            )
+
+        for service_level in search_config.service_levels:
+            for extra_safety_days in search_config.extra_safety_days:
+                for restore_gap_days in search_config.restore_gap_days:
+                    candidates.append(
+                        _build_candidate_policy(
+                            pair_row=pair_row,
+                            service_level=service_level,
+                            extra_safety_days=extra_safety_days,
+                            restore_gap_days=restore_gap_days,
+                            search_config=search_config,
+                        )
+                    )
 
         candidate_df = pd.DataFrame(candidates).drop_duplicates(
             subset=["recommended_reorder_point_units", "recommended_safety_stock_units"]
@@ -150,15 +235,35 @@ def recommend_policy_by_cost_proxy(
 
         scored_candidates: list[dict[str, float | str]] = []
         for candidate in candidate_df.to_dict("records"):
+            achieved_service_level = implied_cycle_service_level(
+                avg_demand_qty=float(pair_row.get("avg_demand_qty", 0.0) or 0.0),
+                demand_std_qty=float(pair_row.get("demand_std_qty", 0.0) or 0.0),
+                lead_time_days=float(pair_row.get("inbound_lead_time_days_median", 1.0) or 1.0),
+                reorder_point_units=float(candidate["recommended_reorder_point_units"]),
+            )
             cost_breakdown = pair_policy_cost_components(
                 pair_row=pair_row,
                 reorder_point_units=float(candidate["recommended_reorder_point_units"]),
                 safety_stock_units=float(candidate["recommended_safety_stock_units"]),
                 config=cost_config,
             )
-            scored_candidates.append({**candidate, **cost_breakdown})
+            meets_required_service_level = (
+                True
+                if required_service_level is None
+                else achieved_service_level >= required_service_level
+            )
+            scored_candidates.append(
+                {
+                    **candidate,
+                    **cost_breakdown,
+                    "achieved_cycle_service_level": float(achieved_service_level),
+                    "meets_required_service_level": bool(meets_required_service_level),
+                }
+            )
 
-        best_candidate = min(scored_candidates, key=lambda item: item["total_cost_proxy"])
+        feasible_candidates = [item for item in scored_candidates if item["meets_required_service_level"]]
+        candidate_pool = feasible_candidates if feasible_candidates else scored_candidates
+        best_candidate = min(candidate_pool, key=lambda item: item["total_cost_proxy"])
 
         recommendations.append(
             {
@@ -169,7 +274,18 @@ def recommend_policy_by_cost_proxy(
                 "recommended_reorder_point_units": float(best_candidate["recommended_reorder_point_units"]),
                 "recommended_safety_stock_units": float(best_candidate["recommended_safety_stock_units"]),
                 "selected_service_level": best_candidate["candidate_service_level"],
+                "selected_extra_safety_days": best_candidate.get("candidate_extra_safety_days", np.nan),
                 "selected_restore_gap_days": best_candidate["candidate_restore_gap_days"],
+                "selected_baseline_scale_factor": best_candidate.get("candidate_baseline_scale_factor", np.nan),
+                "required_service_level": required_service_level if required_service_level is not None else np.nan,
+                "baseline_implied_service_level": implied_cycle_service_level(
+                    avg_demand_qty=float(pair_row.get("avg_demand_qty", 0.0) or 0.0),
+                    demand_std_qty=float(pair_row.get("demand_std_qty", 0.0) or 0.0),
+                    lead_time_days=float(pair_row.get("inbound_lead_time_days_median", 1.0) or 1.0),
+                    reorder_point_units=float(pair_row.get("reorder_point_units", 0.0) or 0.0),
+                ),
+                "recommended_implied_service_level": float(best_candidate["achieved_cycle_service_level"]),
+                "meets_required_service_level": bool(best_candidate["meets_required_service_level"]),
                 "baseline_service_cost": float(baseline_costs["service_cost"]),
                 "baseline_holding_cost": float(baseline_costs["holding_cost"]),
                 "baseline_perishability_risk_cost": float(baseline_costs["perishability_risk_cost"]),

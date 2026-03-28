@@ -85,7 +85,8 @@ def _transfer_dependency_factor(avg_demand_qty: float, production_rate_per_day: 
     """
     if avg_demand_qty <= 0:
         return 0.0
-    return float(avg_demand_qty / max(avg_demand_qty + max(production_rate_per_day, 0.0), 1e-9))
+    uncovered_demand_qty = max(avg_demand_qty - max(production_rate_per_day, 0.0), 0.0)
+    return float(uncovered_demand_qty / max(avg_demand_qty, 1e-9))
 
 
 def _warehouse_isolation_factor(
@@ -274,33 +275,72 @@ def calculate_confidence_score(daily_demand: pd.DataFrame) -> tuple[float, str]:
     return 1.0, "HIGH"
 
 
-import numpy as np
-import pandas as pd
-
 def run_monte_carlo_simulation(
-    avg_demand: float, 
-    std_dev: float, 
-    r_point: float, 
-    s_stock: float, 
-    iterations: int = 1000
+    avg_demand: float,
+    std_dev: float,
+    r_point: float,
+    s_stock: float,
+    lead_time_days: float = 1.0,
+    horizon_days: int = 14,
+    iterations: int = 1000,
+    random_seed: int = 42,
 ) -> tuple[float, list[float]]:
     """
-    Simulates demand paths to estimate stockout probability.
-    
-    Returns:
-        prob_of_stockout: The percentage of iterations where demand exceeded the ROP.
-        simulated_paths: The raw demand values for distribution plotting.
-    """
-    if avg_demand <= 0:
-        return 0.0, [0.0] * iterations
+    Lightweight Monte Carlo replay for a trigger-to-target inventory policy.
 
-    # Generate random demand following a normal distribution
-    # Ensuring demand is never negative
-    simulated_demand = np.random.normal(avg_demand, std_dev, iterations)
-    simulated_demand = np.maximum(simulated_demand, 0)
-    
-    # A stockout occurs if simulated demand during the period exceeds the ROP
-    stockouts = np.sum(simulated_demand > r_point)
-    prob_of_stockout = stockouts / iterations
-    
-    return float(prob_of_stockout), simulated_demand.tolist()
+    Each iteration simulates a short daily inventory path with:
+    - daily demand draws from a clipped Normal distribution
+    - reorder trigger at `r_point`
+    - replenishment target at `s_stock`
+    - inbound orders arriving after `lead_time_days`
+
+    Returns:
+        prob_of_stockout:
+            Share of simulated paths with at least one stockout day.
+        ending_inventory_levels:
+            Final inventory position of each simulated path, useful for a
+            compact distribution chart in the app.
+    """
+    avg_demand = max(float(avg_demand), 0.0)
+    std_dev = max(float(std_dev), 0.0)
+    r_point = max(float(r_point), 0.0)
+    s_stock = max(float(s_stock), r_point)
+    lead_time_days = max(float(lead_time_days), 0.0)
+    horizon_days = max(int(horizon_days), 1)
+    iterations = max(int(iterations), 1)
+
+    if avg_demand == 0 and std_dev == 0:
+        return 0.0, [s_stock] * iterations
+
+    rng = np.random.default_rng(random_seed)
+    lead_time_steps = max(int(round(lead_time_days)), 0)
+    stockout_count = 0
+    ending_inventory_levels: list[float] = []
+
+    for _ in range(iterations):
+        inventory = s_stock
+        has_stockout = False
+        pending_orders: dict[int, float] = {}
+
+        for day in range(horizon_days):
+            inventory += pending_orders.pop(day, 0.0)
+
+            daily_demand = max(float(rng.normal(avg_demand, std_dev)), 0.0)
+            fulfilled_demand = min(inventory, daily_demand)
+            inventory -= fulfilled_demand
+
+            if daily_demand > fulfilled_demand:
+                has_stockout = True
+
+            if inventory <= r_point and not pending_orders:
+                order_qty = max(s_stock - inventory, 0.0)
+                arrival_day = day + lead_time_steps
+                if arrival_day < horizon_days:
+                    pending_orders[arrival_day] = order_qty
+
+        if has_stockout:
+            stockout_count += 1
+        ending_inventory_levels.append(float(inventory))
+
+    prob_of_stockout = stockout_count / iterations
+    return float(prob_of_stockout), ending_inventory_levels
