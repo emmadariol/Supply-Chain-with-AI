@@ -305,6 +305,280 @@ def _allocate_network_redistribution(
     pair_level_panel: pd.DataFrame,
     warehouse_distances: pd.DataFrame | None,
 ) -> pd.DataFrame:
+    try:
+        from ortools.linear_solver import pywraplp
+    except ImportError:
+        return _allocate_network_redistribution_heuristic(
+            recommendations_df=recommendations_df,
+            pair_level_panel=pair_level_panel,
+            warehouse_distances=warehouse_distances,
+        )
+
+    return _allocate_network_redistribution_ortools(
+        recommendations_df=recommendations_df,
+        pair_level_panel=pair_level_panel,
+        warehouse_distances=warehouse_distances,
+        pywraplp=pywraplp,
+    )
+
+
+def _allocate_network_redistribution_ortools(
+    recommendations_df: pd.DataFrame,
+    pair_level_panel: pd.DataFrame,
+    warehouse_distances: pd.DataFrame | None,
+    pywraplp,
+) -> pd.DataFrame:
+    """
+    Allocate SKU deficits to surplus warehouses with OR-Tools.
+
+    For each SKU, solve a continuous linear program:
+    - decision variable x[i,j] = quantity/day moved from source i to destination j
+    - slack variable u[j] = uncovered deficit for destination j
+    - objective = minimize sum((distance + lead_time) * x[i,j]) + big_penalty * sum(u[j])
+    - constraints:
+      * outbound from a source <= surplus at that source
+      * inbound to a destination + slack == deficit at that destination
+    """
+    result = recommendations_df.copy()
+
+    result["recommended_import_source_warehouse"] = pd.NA
+    result["recommended_import_qty_per_day"] = 0.0
+    result["recommended_export_qty_per_day"] = 0.0
+    result["source_lead_time_days"] = np.nan
+    result["source_distance_km"] = np.nan
+    result["source_surplus_after_allocation"] = 0.0
+    result["uncovered_import_need_qty_per_day"] = 0.0
+    result["production_reduction_recommendation_qty_per_day"] = 0.0
+
+    if warehouse_distances is None or warehouse_distances.empty:
+        return result
+
+    route_cols = [
+        "from_warehouse_id",
+        "to_warehouse_id",
+        "lead_time_days",
+        "distance_km",
+    ]
+    if not all(col in warehouse_distances.columns for col in route_cols):
+        return result
+
+    route_df = warehouse_distances[route_cols].dropna(subset=["from_warehouse_id", "to_warehouse_id"]).copy()
+    route_df = route_df.loc[route_df["from_warehouse_id"] != route_df["to_warehouse_id"]]
+    route_df["lead_time_days"] = pd.to_numeric(route_df["lead_time_days"], errors="coerce")
+    route_df["distance_km"] = pd.to_numeric(route_df["distance_km"], errors="coerce")
+    route_df = route_df.dropna(subset=["lead_time_days", "distance_km"])
+    if route_df.empty:
+        return result
+    route_df["route_cost"] = route_df["distance_km"] + route_df["lead_time_days"]
+
+    enriched = result.merge(
+        pair_level_panel[["warehouse_id", "sku_id", "avg_demand_qty", "production_rate_per_day"]],
+        on=["warehouse_id", "sku_id"],
+        how="left",
+    )
+    enriched["avg_demand_qty"] = pd.to_numeric(enriched["avg_demand_qty"], errors="coerce").fillna(0.0)
+    enriched["production_rate_per_day"] = pd.to_numeric(
+        enriched["production_rate_per_day"], errors="coerce"
+    ).fillna(0.0)
+    enriched["recommended_production_rate_per_day"] = pd.to_numeric(
+        enriched["recommended_production_rate_per_day"], errors="coerce"
+    ).fillna(0.0)
+
+    zero_capacity_mask = enriched["production_rate_per_day"] <= 0
+    enriched.loc[zero_capacity_mask, "production_posture"] = "no_local_production"
+    enriched.loc[zero_capacity_mask, "recommended_production_rate_per_day"] = 0.0
+    enriched.loc[
+        zero_capacity_mask,
+        "production_posture_reason",
+    ] = "Configured local production capacity is zero, so this pair is forced to import-only."
+
+    for sku_id, sku_rows in enriched.groupby("sku_id", dropna=False):
+        wh_ids = sku_rows["warehouse_id"].tolist()
+        demand_map = {
+            row["warehouse_id"]: max(float(row["avg_demand_qty"]), 0.0)
+            for _, row in sku_rows.iterrows()
+        }
+        production_map = {
+            row["warehouse_id"]: min(
+                max(float(row["recommended_production_rate_per_day"]), 0.0),
+                max(float(row.get("production_rate_per_day", 0.0)), 0.0),
+            )
+            for _, row in sku_rows.iterrows()
+        }
+
+        surplus_map = {
+            wh_id: max(production_map[wh_id] - demand_map[wh_id], 0.0)
+            for wh_id in wh_ids
+        }
+        deficit_map = {
+            wh_id: max(demand_map[wh_id] - production_map[wh_id], 0.0)
+            for wh_id in wh_ids
+        }
+
+        source_ids = [wh_id for wh_id in wh_ids if surplus_map[wh_id] > 0]
+        dest_ids = [wh_id for wh_id in wh_ids if deficit_map[wh_id] > 0]
+        if not source_ids and not dest_ids:
+            continue
+
+        sku_routes = route_df.loc[
+            route_df["from_warehouse_id"].isin(source_ids)
+            & route_df["to_warehouse_id"].isin(dest_ids)
+        ].copy()
+
+        allocations: list[dict[str, float | str]] = []
+        surplus_remaining = {wh_id: float(surplus_map[wh_id]) for wh_id in wh_ids}
+        deficit_remaining = {wh_id: float(deficit_map[wh_id]) for wh_id in wh_ids}
+
+        if source_ids and dest_ids:
+            solver = pywraplp.Solver.CreateSolver("GLOP")
+            if solver is None:
+                return _allocate_network_redistribution_heuristic(
+                    recommendations_df=recommendations_df,
+                    pair_level_panel=pair_level_panel,
+                    warehouse_distances=warehouse_distances,
+                )
+
+            flow_vars: dict[tuple[str, str], object] = {}
+            route_lookup: dict[tuple[str, str], dict[str, float | str]] = {}
+            for _, route in sku_routes.iterrows():
+                source_id = route["from_warehouse_id"]
+                dest_id = route["to_warehouse_id"]
+                var_key = (source_id, dest_id)
+                flow_vars[var_key] = solver.NumVar(0.0, solver.infinity(), f"x_{sku_id}_{source_id}_{dest_id}")
+                route_lookup[var_key] = {
+                    "lead_time_days": float(route["lead_time_days"]),
+                    "distance_km": float(route["distance_km"]),
+                    "route_cost": float(route["route_cost"]),
+                }
+
+            slack_vars = {
+                dest_id: solver.NumVar(0.0, solver.infinity(), f"u_{sku_id}_{dest_id}")
+                for dest_id in dest_ids
+            }
+
+            for source_id in source_ids:
+                solver.Add(
+                    sum(
+                        flow_vars[(source_id, dest_id)]
+                        for dest_id in dest_ids
+                        if (source_id, dest_id) in flow_vars
+                    ) <= surplus_map[source_id]
+                )
+
+            for dest_id in dest_ids:
+                solver.Add(
+                    sum(
+                        flow_vars[(source_id, dest_id)]
+                        for source_id in source_ids
+                        if (source_id, dest_id) in flow_vars
+                    ) + slack_vars[dest_id] == deficit_map[dest_id]
+                )
+
+            max_route_cost = float(sku_routes["route_cost"].max()) if not sku_routes.empty else 1.0
+            slack_penalty = max(max_route_cost * 10.0 + 1.0, 1.0)
+
+            objective = solver.Objective()
+            for var_key, var in flow_vars.items():
+                objective.SetCoefficient(var, route_lookup[var_key]["route_cost"])
+            for slack_var in slack_vars.values():
+                objective.SetCoefficient(slack_var, slack_penalty)
+            objective.SetMinimization()
+
+            status = solver.Solve()
+            optimal_statuses = {
+                pywraplp.Solver.OPTIMAL,
+                pywraplp.Solver.FEASIBLE,
+            }
+            if status not in optimal_statuses:
+                return _allocate_network_redistribution_heuristic(
+                    recommendations_df=recommendations_df,
+                    pair_level_panel=pair_level_panel,
+                    warehouse_distances=warehouse_distances,
+                )
+
+            for (source_id, dest_id), var in flow_vars.items():
+                allocated_qty = float(var.solution_value())
+                if allocated_qty <= 1e-9:
+                    continue
+                allocations.append(
+                    {
+                        "sku_id": sku_id,
+                        "from_warehouse_id": source_id,
+                        "to_warehouse_id": dest_id,
+                        "allocated_qty": allocated_qty,
+                        "lead_time_days": float(route_lookup[(source_id, dest_id)]["lead_time_days"]),
+                        "distance_km": float(route_lookup[(source_id, dest_id)]["distance_km"]),
+                        "route_cost": float(route_lookup[(source_id, dest_id)]["route_cost"]),
+                    }
+                )
+
+            for source_id in wh_ids:
+                total_outbound = sum(
+                    float(flow_vars[(source_id, dest_id)].solution_value())
+                    for dest_id in dest_ids
+                    if (source_id, dest_id) in flow_vars
+                )
+                surplus_remaining[source_id] = max(float(surplus_map[source_id]) - total_outbound, 0.0)
+
+            for dest_id in wh_ids:
+                if dest_id in slack_vars:
+                    deficit_remaining[dest_id] = max(float(slack_vars[dest_id].solution_value()), 0.0)
+
+        alloc_df = pd.DataFrame(allocations)
+
+        for wh_id in wh_ids:
+            row_selector = (enriched["sku_id"] == sku_id) & (enriched["warehouse_id"] == wh_id)
+
+            if not alloc_df.empty:
+                inbound_alloc = alloc_df.loc[alloc_df["to_warehouse_id"] == wh_id].copy()
+                outbound_alloc = alloc_df.loc[alloc_df["from_warehouse_id"] == wh_id].copy()
+            else:
+                inbound_alloc = pd.DataFrame()
+                outbound_alloc = pd.DataFrame()
+
+            total_inbound = float(inbound_alloc["allocated_qty"].sum()) if not inbound_alloc.empty else 0.0
+            total_outbound = float(outbound_alloc["allocated_qty"].sum()) if not outbound_alloc.empty else 0.0
+
+            enriched.loc[row_selector, "recommended_import_qty_per_day"] = total_inbound
+            enriched.loc[row_selector, "recommended_export_qty_per_day"] = total_outbound
+            enriched.loc[row_selector, "uncovered_import_need_qty_per_day"] = float(deficit_remaining[wh_id])
+            enriched.loc[row_selector, "source_surplus_after_allocation"] = float(surplus_remaining[wh_id])
+
+            if not inbound_alloc.empty:
+                primary_inbound = inbound_alloc.sort_values(
+                    ["allocated_qty", "route_cost", "lead_time_days", "distance_km"],
+                    ascending=[False, True, True, True],
+                    na_position="last",
+                ).iloc[0]
+                enriched.loc[row_selector, "recommended_import_source_warehouse"] = primary_inbound["from_warehouse_id"]
+                enriched.loc[row_selector, "source_lead_time_days"] = primary_inbound["lead_time_days"]
+                enriched.loc[row_selector, "source_distance_km"] = primary_inbound["distance_km"]
+
+            reduction_qty = max(float(surplus_remaining[wh_id]), 0.0)
+            enriched.loc[row_selector, "production_reduction_recommendation_qty_per_day"] = reduction_qty
+
+            if reduction_qty > 0:
+                new_rate = max(production_map[wh_id] - reduction_qty, 0.0)
+                enriched.loc[row_selector, "recommended_production_rate_per_day"] = float(np.ceil(new_rate))
+                posture = str(enriched.loc[row_selector, "production_posture"].iloc[0])
+                if posture in {"maintain_local_production", "increase_local_production"}:
+                    enriched.loc[row_selector, "production_posture"] = "reduce_local_production"
+                    enriched.loc[
+                        row_selector,
+                        "production_posture_reason",
+                    ] = (
+                        "This warehouse has persistent net surplus after OR-Tools redistribution; "
+                        "reducing local production is recommended."
+                    )
+
+    return enriched[result.columns.tolist()]
+
+
+def _allocate_network_redistribution_heuristic(
+    recommendations_df: pd.DataFrame,
+    pair_level_panel: pd.DataFrame,
+    warehouse_distances: pd.DataFrame | None,
+) -> pd.DataFrame:
     """
     Allocate SKU deficits to nearest warehouses with available surplus.
 
@@ -473,33 +747,48 @@ def _allocate_network_redistribution(
                         "reducing local production is recommended."
                     )
 
-    return enriched[result.columns.tolist() + [
-        "recommended_import_source_warehouse",
-        "recommended_import_qty_per_day",
-        "recommended_export_qty_per_day",
-        "source_lead_time_days",
-        "source_distance_km",
-        "source_surplus_after_allocation",
-        "uncovered_import_need_qty_per_day",
-        "production_reduction_recommendation_qty_per_day",
-    ]]
+    return enriched[result.columns.tolist()]
 
 
 def _ensure_posture_consistency(recommendations_df: pd.DataFrame) -> pd.DataFrame:
     """
     Final safeguard: ensure production posture is consistent with recommended production rate.
-    If recommended production is 0, posture must be 'no_local_production' (import-only).
+    Preserve the difference between:
+    - no local production capability/activity
+    - a deliberate decision to pause local production
     """
     result = recommendations_df.copy()
-    
-    # For any row where recommended production is effectively zero, ensure posture is import-only
+
     zero_prod_mask = result["recommended_production_rate_per_day"] <= 0.01
-    result.loc[zero_prod_mask, "production_posture"] = "no_local_production"
+    current_posture = result["production_posture"].fillna("").astype(str)
+    configured_capacity = (
+        pd.to_numeric(result["production_rate_per_day"], errors="coerce").fillna(0.0)
+        if "production_rate_per_day" in result.columns
+        else pd.Series(0.0, index=result.index)
+    )
+
+    # If there is truly no configured local production capability, keep the
+    # posture as import-only. Otherwise preserve intentional pause decisions.
+    no_capacity_mask = (
+        zero_prod_mask
+        & (configured_capacity <= 0.0)
+    )
+    result.loc[no_capacity_mask, "production_posture"] = "no_local_production"
     result.loc[
-        zero_prod_mask, 
-        "production_posture_reason"
-    ] = "Recommended production is zero or near-zero; this pair is import-only."
-    
+        no_capacity_mask,
+        "production_posture_reason",
+    ] = "Configured local production capacity is zero, so this pair is import-only."
+
+    pause_mask = zero_prod_mask & (~no_capacity_mask) & (current_posture == "pause_local_production")
+    result.loc[pause_mask, "production_posture"] = "pause_local_production"
+
+    other_zero_prod_mask = zero_prod_mask & (~no_capacity_mask) & (~pause_mask)
+    result.loc[other_zero_prod_mask, "production_posture"] = "pause_local_production"
+    result.loc[
+        other_zero_prod_mask,
+        "production_posture_reason",
+    ] = "Local production is available but the recommended rate is zero, so production should be paused."
+
     return result
 
 

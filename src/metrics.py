@@ -159,7 +159,10 @@ def pair_policy_cost_components(
         reorder_point_units=reorder_point_units,
     )
 
-    replenishment_cycle_qty = max(safety_stock_units - reorder_point_units, config.minimum_transfer_qty)
+    replenishment_cycle_qty = max(
+        safety_stock_units - reorder_point_units,
+        max(float(config.minimum_transfer_qty), 1e-9),
+    )
     expected_replenishment_events = (
         total_demand_qty / replenishment_cycle_qty if total_demand_qty > 0 else 0.0
     )
