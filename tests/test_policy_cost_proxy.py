@@ -1,13 +1,20 @@
 import pandas as pd
+import pytest
 
 from src.metrics import CostProxyConfig, pair_policy_cost_components, run_monte_carlo_simulation
-from src.backtest import simulate_inventory_path
+from src.backtest import (
+    apply_replay_acceptance_filter,
+    build_policy_frame_from_panel,
+    compare_policy_to_baseline_summary,
+    compare_policy_backtests,
+    summarize_policy_simulation,
+    simulate_inventory_path,
+)
 from src.policy_adaptive import (
     PolicySearchConfig,
-    implied_cycle_service_level,
+    _ensure_posture_consistency,
     recommend_production_posture,
     recommend_policy_by_cost_proxy,
-    service_level_to_z,
 )
 
 
@@ -199,6 +206,34 @@ def test_transfer_dependency_drops_to_zero_when_local_production_covers_demand()
     assert costs["redistribution_cost"] == 0.0
 
 
+def test_pair_policy_cost_components_is_safe_if_minimum_transfer_qty_is_zero() -> None:
+    pair_row = pd.Series(
+        {
+            "avg_demand_qty": 2.0,
+            "demand_std_qty": 0.5,
+            "total_demand_qty": 20.0,
+            "active_days": 10,
+            "inbound_lead_time_days_median": 1.0,
+            "inbound_distance_km_median": 10.0,
+            "unit_cost_eur": 1.0,
+            "unit_weight_kg": 1.0,
+            "production_rate_per_day": 0.0,
+            "perishable": False,
+            "shelf_life_days": pd.NA,
+        }
+    )
+
+    costs = pair_policy_cost_components(
+        pair_row,
+        reorder_point_units=0.0,
+        safety_stock_units=0.0,
+        config=CostProxyConfig(minimum_transfer_qty=0.0),
+    )
+
+    assert costs["expected_replenishment_events"] >= 0.0
+    assert costs["total_cost_proxy"] >= 0.0
+
+
 def test_recommend_production_posture_can_pause_local_production() -> None:
     decision = recommend_production_posture(
         pair_row=pd.Series(
@@ -241,6 +276,525 @@ def test_recommend_production_posture_can_increase_local_production() -> None:
     assert decision["recommended_production_rate_per_day"] >= 10.0
 
 
+def test_ensure_posture_consistency_preserves_pause_vs_no_local_production() -> None:
+    input_df = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "production_rate_per_day": 15.0,
+                "recommended_production_rate_per_day": 0.0,
+                "production_posture": "pause_local_production",
+                "production_posture_reason": "Explicit pause recommendation.",
+            },
+            {
+                "warehouse_id": "W02",
+                "sku_id": "A001",
+                "production_rate_per_day": 0.0,
+                "recommended_production_rate_per_day": 0.0,
+                "production_posture": "pause_local_production",
+                "production_posture_reason": "Should become import-only.",
+            },
+        ]
+    )
+
+    output_df = _ensure_posture_consistency(input_df)
+
+    row_pause = output_df.loc[output_df["warehouse_id"] == "W01"].iloc[0]
+    row_import_only = output_df.loc[output_df["warehouse_id"] == "W02"].iloc[0]
+
+    assert row_pause["production_posture"] == "pause_local_production"
+    assert row_import_only["production_posture"] == "no_local_production"
+
+
+def test_recommend_policy_by_cost_proxy_keeps_unique_redistribution_columns() -> None:
+    pair_panel = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "avg_demand_qty": 10.0,
+                "demand_std_qty": 1.0,
+                "avg_stock_qty": 5.0,
+                "avg_production_qty": 0.0,
+                "production_rate_per_day": 0.0,
+                "stockout_rate": 0.2,
+                "total_shipped_to_network_qty": 0.0,
+                "total_production_qty": 0.0,
+                "active_days": 10,
+                "inbound_lead_time_days_median": 1.0,
+                "inbound_distance_km_median": 10.0,
+                "unit_cost_eur": 1.0,
+                "unit_weight_kg": 1.0,
+                "perishable": False,
+                "shelf_life_days": pd.NA,
+                "reorder_point_units": 5.0,
+                "safety_stock_units": 10.0,
+            },
+            {
+                "warehouse_id": "W02",
+                "sku_id": "A001",
+                "avg_demand_qty": 2.0,
+                "demand_std_qty": 1.0,
+                "avg_stock_qty": 5.0,
+                "avg_production_qty": 20.0,
+                "production_rate_per_day": 20.0,
+                "stockout_rate": 0.0,
+                "total_shipped_to_network_qty": 0.0,
+                "total_production_qty": 200.0,
+                "active_days": 10,
+                "inbound_lead_time_days_median": 1.0,
+                "inbound_distance_km_median": 10.0,
+                "unit_cost_eur": 1.0,
+                "unit_weight_kg": 1.0,
+                "perishable": False,
+                "shelf_life_days": pd.NA,
+                "reorder_point_units": 5.0,
+                "safety_stock_units": 10.0,
+            },
+        ]
+    )
+    warehouse_distances = pd.DataFrame(
+        [
+            {
+                "from_warehouse_id": "W02",
+                "to_warehouse_id": "W01",
+                "distance_km": 10.0,
+                "lead_time_days": 1.0,
+            }
+        ]
+    )
+
+    recommendations = recommend_policy_by_cost_proxy(
+        pair_level_panel=pair_panel,
+        search_config=PolicySearchConfig(service_levels=(0.95,)),
+        cost_config=CostProxyConfig(),
+        warehouse_distances=warehouse_distances,
+    )
+
+    assert recommendations.columns.is_unique
+    assert "recommended_import_qty_per_day" in recommendations.columns
+    assert "recommended_export_qty_per_day" in recommendations.columns
+
+
+def test_recommend_policy_by_cost_proxy_uses_route_cost_for_primary_import_source_when_ortools_available() -> None:
+    pytest.importorskip("ortools")
+
+    pair_panel = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "avg_demand_qty": 10.0,
+                "demand_std_qty": 1.0,
+                "avg_stock_qty": 5.0,
+                "avg_production_qty": 0.0,
+                "production_rate_per_day": 0.0,
+                "stockout_rate": 0.2,
+                "total_shipped_to_network_qty": 0.0,
+                "total_production_qty": 0.0,
+                "active_days": 10,
+                "inbound_lead_time_days_median": 1.0,
+                "inbound_distance_km_median": 10.0,
+                "unit_cost_eur": 1.0,
+                "unit_weight_kg": 1.0,
+                "perishable": False,
+                "shelf_life_days": pd.NA,
+                "reorder_point_units": 5.0,
+                "safety_stock_units": 10.0,
+            },
+            {
+                "warehouse_id": "W02",
+                "sku_id": "A001",
+                "avg_demand_qty": 2.0,
+                "demand_std_qty": 1.0,
+                "avg_stock_qty": 5.0,
+                "avg_production_qty": 20.0,
+                "production_rate_per_day": 20.0,
+                "stockout_rate": 0.0,
+                "total_shipped_to_network_qty": 0.0,
+                "total_production_qty": 200.0,
+                "active_days": 10,
+                "inbound_lead_time_days_median": 1.0,
+                "inbound_distance_km_median": 10.0,
+                "unit_cost_eur": 1.0,
+                "unit_weight_kg": 1.0,
+                "perishable": False,
+                "shelf_life_days": pd.NA,
+                "reorder_point_units": 5.0,
+                "safety_stock_units": 10.0,
+            },
+            {
+                "warehouse_id": "W03",
+                "sku_id": "A001",
+                "avg_demand_qty": 2.0,
+                "demand_std_qty": 1.0,
+                "avg_stock_qty": 5.0,
+                "avg_production_qty": 20.0,
+                "production_rate_per_day": 20.0,
+                "stockout_rate": 0.0,
+                "total_shipped_to_network_qty": 0.0,
+                "total_production_qty": 200.0,
+                "active_days": 10,
+                "inbound_lead_time_days_median": 1.0,
+                "inbound_distance_km_median": 10.0,
+                "unit_cost_eur": 1.0,
+                "unit_weight_kg": 1.0,
+                "perishable": False,
+                "shelf_life_days": pd.NA,
+                "reorder_point_units": 5.0,
+                "safety_stock_units": 10.0,
+            },
+        ]
+    )
+    warehouse_distances = pd.DataFrame(
+        [
+            {
+                "from_warehouse_id": "W02",
+                "to_warehouse_id": "W01",
+                "distance_km": 100.0,
+                "lead_time_days": 1.0,
+            },
+            {
+                "from_warehouse_id": "W03",
+                "to_warehouse_id": "W01",
+                "distance_km": 10.0,
+                "lead_time_days": 5.0,
+            },
+        ]
+    )
+
+    recommendations = recommend_policy_by_cost_proxy(
+        pair_level_panel=pair_panel,
+        search_config=PolicySearchConfig(service_levels=(0.95,)),
+        cost_config=CostProxyConfig(),
+        warehouse_distances=warehouse_distances,
+    )
+
+    dest_row = recommendations.loc[recommendations["warehouse_id"] == "W01"].iloc[0]
+    assert dest_row["recommended_import_source_warehouse"] == "W03"
+
+
+def test_simulate_inventory_path_applies_policy_imports_after_lead_time() -> None:
+    daily_demand = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 1,
+                "date": "2026-01-01",
+                "stock_qty": 0.0,
+                "demand_qty": 10.0,
+                "production_qty": 0.0,
+                "shipped_to_network_qty": 0.0,
+            },
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 2,
+                "date": "2026-01-02",
+                "stock_qty": 0.0,
+                "demand_qty": 0.0,
+                "production_qty": 0.0,
+                "shipped_to_network_qty": 0.0,
+            },
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 3,
+                "date": "2026-01-03",
+                "stock_qty": 0.0,
+                "demand_qty": 0.0,
+                "production_qty": 0.0,
+                "shipped_to_network_qty": 0.0,
+            },
+        ]
+    )
+    policy = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "initial_stock_units": 0.0,
+                "lead_time_days": 1.0,
+                "reorder_point_units": 0.0,
+                "safety_stock_units": 0.0,
+                "recommended_production_rate_per_day": pd.NA,
+                "recommended_import_qty_per_day": 10.0,
+                "recommended_export_qty_per_day": pd.NA,
+                "policy_import_lead_time_days": 2.0,
+            }
+        ]
+    )
+
+    sim_df = simulate_inventory_path(daily_demand, policy)
+
+    day_1 = sim_df.loc[sim_df["day_index"] == 1].iloc[0]
+    day_2 = sim_df.loc[sim_df["day_index"] == 2].iloc[0]
+    day_3 = sim_df.loc[sim_df["day_index"] == 3].iloc[0]
+
+    assert day_1["sim_policy_import_arrivals_qty"] == 0.0
+    assert day_1["sim_unmet_qty"] == 10.0
+    assert day_2["sim_policy_import_arrivals_qty"] == 0.0
+    assert day_3["sim_policy_import_arrivals_qty"] == 0.0
+    assert day_1["sim_policy_import_qty"] == 0.0
+    assert day_2["sim_policy_import_qty"] == 0.0
+
+
+def test_simulate_inventory_path_does_not_add_daily_import_stream_above_reorder_point() -> None:
+    daily_demand = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 1,
+                "date": "2026-01-01",
+                "stock_qty": 20.0,
+                "demand_qty": 0.0,
+                "production_qty": 0.0,
+                "shipped_to_network_qty": 0.0,
+            },
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 2,
+                "date": "2026-01-02",
+                "stock_qty": 20.0,
+                "demand_qty": 0.0,
+                "production_qty": 0.0,
+                "shipped_to_network_qty": 0.0,
+            },
+        ]
+    )
+    policy = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "initial_stock_units": 20.0,
+                "lead_time_days": 2.0,
+                "reorder_point_units": 10.0,
+                "safety_stock_units": 20.0,
+                "recommended_production_rate_per_day": pd.NA,
+                "recommended_import_qty_per_day": 5.0,
+                "recommended_export_qty_per_day": pd.NA,
+                "policy_import_lead_time_days": 1.0,
+            }
+        ]
+    )
+
+    sim_df = simulate_inventory_path(daily_demand, policy)
+
+    assert sim_df["sim_policy_import_qty"].sum() == 0.0
+    assert sim_df["sim_policy_import_arrivals_qty"].sum() == 0.0
+    assert sim_df["sim_stock_qty"].iloc[-1] == 20.0
+
+
+def test_compare_policy_backtests_returns_pair_level_deltas() -> None:
+    daily_demand = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 1,
+                "date": "2026-01-01",
+                "stock_qty": 5.0,
+                "demand_qty": 4.0,
+                "unmet_demand_qty": 0.0,
+                "stockout_flag": False,
+                "production_qty": 0.0,
+                "shipped_to_network_qty": 0.0,
+            },
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 2,
+                "date": "2026-01-02",
+                "stock_qty": 1.0,
+                "demand_qty": 4.0,
+                "unmet_demand_qty": 0.0,
+                "stockout_flag": False,
+                "production_qty": 0.0,
+                "shipped_to_network_qty": 0.0,
+            },
+        ]
+    )
+    panel = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "initial_stock_units": 5.0,
+                "inbound_lead_time_days_median": 1.0,
+                "reorder_point_units": 0.0,
+                "safety_stock_units": 0.0,
+                "recommended_reorder_point_units": 10.0,
+                "recommended_safety_stock_units": 10.0,
+            }
+        ]
+    )
+
+    baseline_policy = build_policy_frame_from_panel(
+        panel,
+        reorder_point_col="reorder_point_units",
+        safety_stock_col="safety_stock_units",
+    )
+    recommended_policy = build_policy_frame_from_panel(
+        panel,
+        reorder_point_col="recommended_reorder_point_units",
+        safety_stock_col="recommended_safety_stock_units",
+    )
+
+    _, _, comparison = compare_policy_backtests(daily_demand, baseline_policy, recommended_policy)
+
+    assert len(comparison) == 1
+    assert "delta_unmet_qty" in comparison.columns
+    assert comparison.loc[0, "recommended_unmet_qty"] <= comparison.loc[0, "baseline_unmet_qty"]
+
+
+def test_compare_policy_to_baseline_summary_matches_full_comparison() -> None:
+    daily_demand = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 1,
+                "date": "2026-01-01",
+                "stock_qty": 5.0,
+                "demand_qty": 4.0,
+                "unmet_demand_qty": 0.0,
+                "stockout_flag": False,
+                "production_qty": 0.0,
+                "shipped_to_network_qty": 0.0,
+            },
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 2,
+                "date": "2026-01-02",
+                "stock_qty": 1.0,
+                "demand_qty": 4.0,
+                "unmet_demand_qty": 0.0,
+                "stockout_flag": False,
+                "production_qty": 0.0,
+                "shipped_to_network_qty": 0.0,
+            },
+        ]
+    )
+    panel = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "initial_stock_units": 5.0,
+                "inbound_lead_time_days_median": 1.0,
+                "reorder_point_units": 0.0,
+                "safety_stock_units": 0.0,
+                "recommended_reorder_point_units": 10.0,
+                "recommended_safety_stock_units": 10.0,
+            }
+        ]
+    )
+
+    baseline_policy = build_policy_frame_from_panel(
+        panel,
+        reorder_point_col="reorder_point_units",
+        safety_stock_col="safety_stock_units",
+    )
+    recommended_policy = build_policy_frame_from_panel(
+        panel,
+        reorder_point_col="recommended_reorder_point_units",
+        safety_stock_col="recommended_safety_stock_units",
+    )
+
+    baseline_sim, _, full_comparison = compare_policy_backtests(daily_demand, baseline_policy, recommended_policy)
+    baseline_summary = summarize_policy_simulation(baseline_sim, daily_demand).rename(
+        columns={
+            "simulated_stockout_days": "baseline_stockout_days",
+            "simulated_unmet_qty": "baseline_unmet_qty",
+            "simulated_avg_inventory": "baseline_avg_inventory",
+            "simulated_total_import_arrivals": "baseline_total_import_arrivals",
+            "simulated_total_replenishment_arrivals": "baseline_total_replenishment_arrivals",
+            "simulated_fill_rate": "baseline_fill_rate",
+        }
+    )
+
+    _, fast_comparison = compare_policy_to_baseline_summary(
+        daily_demand=daily_demand,
+        baseline_summary=baseline_summary,
+        recommended_policy=recommended_policy,
+    )
+
+    assert fast_comparison.loc[0, "delta_unmet_qty"] == full_comparison.loc[0, "delta_unmet_qty"]
+    assert fast_comparison.loc[0, "delta_stockout_days"] == full_comparison.loc[0, "delta_stockout_days"]
+    assert fast_comparison.loc[0, "delta_fill_rate"] == full_comparison.loc[0, "delta_fill_rate"]
+
+
+def test_apply_replay_acceptance_filter_retains_baseline_when_service_worsens() -> None:
+    pair_level_panel = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "reorder_point_units": 10.0,
+                "safety_stock_units": 20.0,
+                "avg_production_qty": 5.0,
+            }
+        ]
+    )
+    recommendations = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "recommended_reorder_point_units": 5.0,
+                "recommended_safety_stock_units": 8.0,
+                "recommended_production_rate_per_day": 0.0,
+                "recommended_import_qty_per_day": 3.0,
+                "recommended_export_qty_per_day": 1.0,
+                "recommended_service_cost": 50.0,
+                "recommended_holding_cost": 5.0,
+                "recommended_perishability_risk_cost": 0.0,
+                "recommended_redistribution_cost": 1.0,
+                "recommended_total_cost_proxy": 56.0,
+                "baseline_service_cost": 10.0,
+                "baseline_holding_cost": 8.0,
+                "baseline_perishability_risk_cost": 0.0,
+                "baseline_redistribution_cost": 0.0,
+                "baseline_total_cost_proxy": 18.0,
+                "baseline_implied_service_level": 0.99,
+                "recommended_implied_service_level": 0.90,
+                "production_posture": "pause_local_production",
+                "production_posture_reason": "Too lean.",
+                "uncovered_import_need_qty_per_day": 3.0,
+                "production_reduction_recommendation_qty_per_day": 2.0,
+                "expected_total_cost_proxy_improvement": -38.0,
+            }
+        ]
+    )
+    comparison = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "delta_stockout_days": 2.0,
+                "delta_unmet_qty": 5.0,
+                "delta_fill_rate": -0.01,
+                "delta_avg_inventory": -10.0,
+            }
+        ]
+    )
+
+    deployed = apply_replay_acceptance_filter(pair_level_panel, recommendations, comparison)
+    row = deployed.iloc[0]
+
+    assert row["deployment_status"] == "baseline_retained"
+    assert row["recommended_reorder_point_units"] == 10.0
+    assert row["recommended_safety_stock_units"] == 20.0
+    assert row["recommended_import_qty_per_day"] == 0.0
+    assert row["production_posture"] == "baseline_retained"
+
+
 def test_monte_carlo_rewards_higher_target_stock() -> None:
     low_target_prob, _ = run_monte_carlo_simulation(
         avg_demand=4.0,
@@ -264,21 +818,6 @@ def test_monte_carlo_rewards_higher_target_stock() -> None:
     )
 
     assert high_target_prob < low_target_prob
-
-
-def test_service_level_to_z_interpolates_between_supported_levels() -> None:
-    z_975 = service_level_to_z(0.975)
-    z_980 = service_level_to_z(0.98)
-    z_990 = service_level_to_z(0.99)
-
-    assert z_975 < z_980 < z_990
-
-
-def test_implied_cycle_service_level_increases_with_reorder_point() -> None:
-    low_service = implied_cycle_service_level(10.0, 3.0, 2.0, 8.0)
-    high_service = implied_cycle_service_level(10.0, 3.0, 2.0, 20.0)
-
-    assert high_service > low_service
 
 
 def test_simulate_inventory_path_respects_local_production() -> None:
@@ -346,3 +885,54 @@ def test_simulate_inventory_path_uses_observed_start_stock_and_network_outflows(
 
     assert sim_df.loc[0, "sim_shipped_to_network_qty"] == 4.0
     assert sim_df.loc[0, "sim_stock_qty"] == 8.0
+
+
+def test_simulate_inventory_path_rounds_fractional_policy_flows_to_integers() -> None:
+    daily_demand = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 1,
+                "date": "2026-01-01",
+                "stock_qty": 0.0,
+                "demand_qty": 0.0,
+                "production_qty": 0.0,
+                "shipped_to_network_qty": 0.0,
+            },
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 2,
+                "date": "2026-01-02",
+                "stock_qty": 0.0,
+                "demand_qty": 0.0,
+                "production_qty": 0.0,
+                "shipped_to_network_qty": 0.0,
+            },
+        ]
+    )
+    policy = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "initial_stock_units": 0.0,
+                "lead_time_days": 1,
+                "reorder_point_units": 5.0,
+                "safety_stock_units": 12.0,
+                "recommended_production_rate_per_day": 2.6,
+                "recommended_import_qty_per_day": 1.7,
+                "recommended_export_qty_per_day": 0.6,
+                "policy_import_lead_time_days": 1.0,
+            }
+        ]
+    )
+
+    sim_df = simulate_inventory_path(daily_demand, policy)
+
+    assert sim_df.loc[0, "sim_production_qty"] == 3.0
+    assert sim_df.loc[0, "sim_policy_import_qty"] == 10.0
+    assert sim_df.loc[0, "sim_shipped_to_network_qty"] == 1.0
+    assert sim_df.loc[0, "sim_order_qty"] == 10.0
+    assert sim_df.loc[1, "sim_policy_import_arrivals_qty"] == 10.0

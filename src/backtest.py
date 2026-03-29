@@ -24,6 +24,12 @@ def _to_daily_increments(series: pd.Series) -> pd.Series:
         inc.iloc[0] = s.iloc[0] if pd.notna(s.iloc[0]) else 0.0
     return inc.fillna(0.0).clip(lower=0.0)
 
+
+def _round_nonnegative_units(value: float | int | None) -> int:
+    """Round operational flows to whole non-negative units for replay."""
+    numeric_value = pd.to_numeric(pd.Series([value]), errors="coerce").fillna(0.0).iloc[0]
+    return int(max(round(float(numeric_value)), 0))
+
 def simulate_and_score_policies(
     pair_level_panel: pd.DataFrame, 
     cost_config: CostProxyConfig
@@ -80,14 +86,18 @@ def simulate_inventory_path(daily_demand: pd.DataFrame, policy: pd.DataFrame) ->
             current_inventory = float(group["initial_stock_units"].iloc[0])
         lead_time = int(group["lead_time_days"].iloc[0]) if "lead_time_days" in group.columns else 2
         pending_shipments = []
+        pending_policy_imports = []
 
         for _, row in group.iterrows():
             day = row["day_index"]
             # Handle arrivals
             arrivals = [s for s in pending_shipments if s[0] == day]
+            import_arrivals = [s for s in pending_policy_imports if s[0] == day]
             inbound_arrivals_qty = sum(q for _, q in arrivals)
-            current_inventory += inbound_arrivals_qty
+            policy_import_arrivals_qty = sum(q for _, q in import_arrivals)
+            current_inventory += inbound_arrivals_qty + policy_import_arrivals_qty
             pending_shipments = [s for s in pending_shipments if s[0] > day]
+            pending_policy_imports = [s for s in pending_policy_imports if s[0] > day]
 
             # Use policy-level production when provided; otherwise fall back to history.
             production_qty = (
@@ -95,6 +105,7 @@ def simulate_inventory_path(daily_demand: pd.DataFrame, policy: pd.DataFrame) ->
                 if pd.notna(row.get("recommended_production_rate_per_day"))
                 else (row["production_qty"] if pd.notna(row.get("production_qty")) else 0)
             )
+            production_qty = _round_nonnegative_units(production_qty)
             current_inventory += production_qty
 
             # Use policy-level export when provided; otherwise fall back to history.
@@ -103,15 +114,17 @@ def simulate_inventory_path(daily_demand: pd.DataFrame, policy: pd.DataFrame) ->
                 if pd.notna(row.get("recommended_export_qty_per_day"))
                 else (row["shipped_to_network_qty"] if pd.notna(row.get("shipped_to_network_qty")) else 0)
             )
+            shipped_to_network_qty = _round_nonnegative_units(shipped_to_network_qty)
             current_inventory = max(current_inventory - shipped_to_network_qty, 0)
 
-            # Policy-level import can be modeled as regular inbound flow.
-            policy_import_qty = (
-                row["recommended_import_qty_per_day"]
-                if pd.notna(row.get("recommended_import_qty_per_day"))
-                else 0
+            # Policy-level imports are treated as the replenishment source when
+            # a pair is import-supported, not as a free standing daily inflow.
+            policy_import_qty = 0
+            policy_import_lead_time = (
+                int(row["policy_import_lead_time_days"])
+                if pd.notna(row.get("policy_import_lead_time_days"))
+                else lead_time
             )
-            current_inventory += policy_import_qty
 
             # Handle demand
             demand = row["demand_qty"] if pd.notna(row["demand_qty"]) else 0
@@ -123,10 +136,15 @@ def simulate_inventory_path(daily_demand: pd.DataFrame, policy: pd.DataFrame) ->
             rop = row["reorder_point_units"]
             ss = row["safety_stock_units"]
             order_qty = 0
-            if current_inventory <= rop and not pending_shipments:
-                order_qty = max(ss - current_inventory, 0)
+            configured_import_support = _round_nonnegative_units(row.get("recommended_import_qty_per_day"))
+            if current_inventory <= rop and not pending_shipments and not pending_policy_imports:
+                order_qty = _round_nonnegative_units(max(ss - current_inventory, 0))
                 if order_qty > 0:
-                    pending_shipments.append((day + lead_time, order_qty))
+                    if configured_import_support > 0:
+                        policy_import_qty = order_qty
+                        pending_policy_imports.append((day + max(policy_import_lead_time, 1), policy_import_qty))
+                    else:
+                        pending_shipments.append((day + lead_time, order_qty))
 
             results.append({
                 "day_index": day, "warehouse_id": wh_id, "sku_id": sku_id,
@@ -135,7 +153,309 @@ def simulate_inventory_path(daily_demand: pd.DataFrame, policy: pd.DataFrame) ->
                 "sim_production_qty": production_qty,
                 "sim_shipped_to_network_qty": shipped_to_network_qty,
                 "sim_policy_import_qty": policy_import_qty,
+                "sim_policy_import_arrivals_qty": policy_import_arrivals_qty,
                 "sim_inbound_arrivals_qty": inbound_arrivals_qty,
                 "sim_order_qty": order_qty,
             })
     return pd.DataFrame(results)
+
+
+def build_policy_frame_from_panel(
+    panel: pd.DataFrame,
+    reorder_point_col: str,
+    safety_stock_col: str,
+    production_rate_col: str | None = None,
+    import_qty_col: str | None = None,
+    export_qty_col: str | None = None,
+    import_lead_time_col: str | None = None,
+) -> pd.DataFrame:
+    """
+    Build a policy frame compatible with ``simulate_inventory_path`` from a pair-level panel.
+    Optional policy-control columns default to NA so the simulator falls back to history.
+    """
+    policy = panel[
+        [
+            "warehouse_id",
+            "sku_id",
+            "initial_stock_units",
+            "inbound_lead_time_days_median",
+            reorder_point_col,
+            safety_stock_col,
+        ]
+    ].copy()
+    policy = policy.rename(
+        columns={
+            "inbound_lead_time_days_median": "lead_time_days",
+            reorder_point_col: "reorder_point_units",
+            safety_stock_col: "safety_stock_units",
+        }
+    )
+
+    policy["recommended_production_rate_per_day"] = (
+        pd.to_numeric(panel[production_rate_col], errors="coerce")
+        if production_rate_col and production_rate_col in panel.columns
+        else pd.NA
+    )
+    policy["recommended_import_qty_per_day"] = (
+        pd.to_numeric(panel[import_qty_col], errors="coerce")
+        if import_qty_col and import_qty_col in panel.columns
+        else pd.NA
+    )
+    policy["recommended_export_qty_per_day"] = (
+        pd.to_numeric(panel[export_qty_col], errors="coerce")
+        if export_qty_col and export_qty_col in panel.columns
+        else pd.NA
+    )
+    policy["policy_import_lead_time_days"] = (
+        pd.to_numeric(panel[import_lead_time_col], errors="coerce")
+        if import_lead_time_col and import_lead_time_col in panel.columns
+        else pd.NA
+    )
+    return policy
+
+
+def summarize_policy_simulation(
+    sim_df: pd.DataFrame,
+    daily_demand: pd.DataFrame,
+) -> pd.DataFrame:
+    """
+    Summarize a policy replay at ``(warehouse_id, sku_id)`` level.
+    """
+    demand_summary = (
+        daily_demand.groupby(["warehouse_id", "sku_id"], dropna=False)
+        .agg(
+            total_demand_qty=("demand_qty", lambda s: pd.to_numeric(s, errors="coerce").fillna(0.0).sum()),
+            observed_stockout_days=("stockout_flag", lambda s: pd.Series(s).fillna(False).astype(bool).sum()),
+            observed_unmet_qty=("unmet_demand_qty", lambda s: pd.to_numeric(s, errors="coerce").fillna(0.0).sum()),
+            active_days=("day_index", "count"),
+        )
+        .reset_index()
+    )
+
+    sim_summary = (
+        sim_df.groupby(["warehouse_id", "sku_id"], dropna=False)
+        .agg(
+            simulated_stockout_days=("sim_stockout_flag", "sum"),
+            simulated_unmet_qty=("sim_unmet_qty", "sum"),
+            simulated_avg_inventory=("sim_stock_qty", "mean"),
+            simulated_total_import_arrivals=("sim_policy_import_arrivals_qty", "sum"),
+            simulated_total_replenishment_arrivals=("sim_inbound_arrivals_qty", "sum"),
+        )
+        .reset_index()
+    )
+
+    summary = demand_summary.merge(sim_summary, on=["warehouse_id", "sku_id"], how="left")
+    summary["simulated_stockout_days"] = summary["simulated_stockout_days"].fillna(0.0)
+    summary["simulated_unmet_qty"] = summary["simulated_unmet_qty"].fillna(0.0)
+    summary["simulated_avg_inventory"] = summary["simulated_avg_inventory"].fillna(0.0)
+    summary["simulated_total_import_arrivals"] = summary["simulated_total_import_arrivals"].fillna(0.0)
+    summary["simulated_total_replenishment_arrivals"] = summary["simulated_total_replenishment_arrivals"].fillna(0.0)
+    summary["simulated_fill_rate"] = 1.0 - (
+        summary["simulated_unmet_qty"] / summary["total_demand_qty"].where(summary["total_demand_qty"] > 0, 1.0)
+    )
+    summary["observed_fill_rate"] = 1.0 - (
+        summary["observed_unmet_qty"] / summary["total_demand_qty"].where(summary["total_demand_qty"] > 0, 1.0)
+    )
+    return summary
+
+
+def compare_policy_backtests(
+    daily_demand: pd.DataFrame,
+    baseline_policy: pd.DataFrame,
+    recommended_policy: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Replay baseline and recommended policies and return:
+    - baseline simulation path
+    - recommended simulation path
+    - pair-level comparison table
+    """
+    baseline_sim = simulate_inventory_path(daily_demand, baseline_policy)
+    recommended_sim = simulate_inventory_path(daily_demand, recommended_policy)
+
+    baseline_summary = summarize_policy_simulation(baseline_sim, daily_demand).rename(
+        columns={
+            "simulated_stockout_days": "baseline_stockout_days",
+            "simulated_unmet_qty": "baseline_unmet_qty",
+            "simulated_avg_inventory": "baseline_avg_inventory",
+            "simulated_total_import_arrivals": "baseline_total_import_arrivals",
+            "simulated_total_replenishment_arrivals": "baseline_total_replenishment_arrivals",
+            "simulated_fill_rate": "baseline_fill_rate",
+        }
+    )
+    recommended_summary = summarize_policy_simulation(recommended_sim, daily_demand).rename(
+        columns={
+            "simulated_stockout_days": "recommended_stockout_days",
+            "simulated_unmet_qty": "recommended_unmet_qty",
+            "simulated_avg_inventory": "recommended_avg_inventory",
+            "simulated_total_import_arrivals": "recommended_total_import_arrivals",
+            "simulated_total_replenishment_arrivals": "recommended_total_replenishment_arrivals",
+            "simulated_fill_rate": "recommended_fill_rate",
+        }
+    )
+
+    comparison = baseline_summary.merge(
+        recommended_summary[
+            [
+                "warehouse_id",
+                "sku_id",
+                "recommended_stockout_days",
+                "recommended_unmet_qty",
+                "recommended_avg_inventory",
+                "recommended_total_import_arrivals",
+                "recommended_total_replenishment_arrivals",
+                "recommended_fill_rate",
+            ]
+        ],
+        on=["warehouse_id", "sku_id"],
+        how="left",
+    )
+    comparison["delta_stockout_days"] = comparison["recommended_stockout_days"] - comparison["baseline_stockout_days"]
+    comparison["delta_unmet_qty"] = comparison["recommended_unmet_qty"] - comparison["baseline_unmet_qty"]
+    comparison["delta_avg_inventory"] = comparison["recommended_avg_inventory"] - comparison["baseline_avg_inventory"]
+    comparison["delta_fill_rate"] = comparison["recommended_fill_rate"] - comparison["baseline_fill_rate"]
+    return baseline_sim, recommended_sim, comparison
+
+
+def compare_policy_to_baseline_summary(
+    daily_demand: pd.DataFrame,
+    baseline_summary: pd.DataFrame,
+    recommended_policy: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """
+    Replay only the recommended policy and compare it against a precomputed
+    baseline summary. This avoids rerunning the baseline simulation repeatedly
+    during parameter calibration.
+    """
+    recommended_sim = simulate_inventory_path(daily_demand, recommended_policy)
+    recommended_summary = summarize_policy_simulation(recommended_sim, daily_demand).rename(
+        columns={
+            "simulated_stockout_days": "recommended_stockout_days",
+            "simulated_unmet_qty": "recommended_unmet_qty",
+            "simulated_avg_inventory": "recommended_avg_inventory",
+            "simulated_total_import_arrivals": "recommended_total_import_arrivals",
+            "simulated_total_replenishment_arrivals": "recommended_total_replenishment_arrivals",
+            "simulated_fill_rate": "recommended_fill_rate",
+        }
+    )
+
+    comparison = baseline_summary.merge(
+        recommended_summary[
+            [
+                "warehouse_id",
+                "sku_id",
+                "recommended_stockout_days",
+                "recommended_unmet_qty",
+                "recommended_avg_inventory",
+                "recommended_total_import_arrivals",
+                "recommended_total_replenishment_arrivals",
+                "recommended_fill_rate",
+            ]
+        ],
+        on=["warehouse_id", "sku_id"],
+        how="left",
+    )
+    comparison["delta_stockout_days"] = comparison["recommended_stockout_days"] - comparison["baseline_stockout_days"]
+    comparison["delta_unmet_qty"] = comparison["recommended_unmet_qty"] - comparison["baseline_unmet_qty"]
+    comparison["delta_avg_inventory"] = comparison["recommended_avg_inventory"] - comparison["baseline_avg_inventory"]
+    comparison["delta_fill_rate"] = comparison["recommended_fill_rate"] - comparison["baseline_fill_rate"]
+    return recommended_sim, comparison
+
+
+def apply_replay_acceptance_filter(
+    pair_level_panel: pd.DataFrame,
+    recommendations: pd.DataFrame,
+    comparison: pd.DataFrame,
+    fill_rate_tolerance: float = -0.005,
+) -> pd.DataFrame:
+    """
+    Convert raw recommendations into deployed recommendations by retaining the
+    baseline policy whenever replay service gets worse than the allowed tolerance.
+    """
+    key_cols = ["warehouse_id", "sku_id"]
+    baseline_cols = [
+        "reorder_point_units",
+        "safety_stock_units",
+        "avg_production_qty",
+        "baseline_service_cost",
+        "baseline_holding_cost",
+        "baseline_perishability_risk_cost",
+        "baseline_redistribution_cost",
+        "baseline_total_cost_proxy",
+        "baseline_implied_service_level",
+    ]
+    available_baseline_cols = [col for col in baseline_cols if col in recommendations.columns]
+    deployed = recommendations.merge(
+        pair_level_panel[key_cols + ["reorder_point_units", "safety_stock_units", "avg_production_qty"]],
+        on=key_cols,
+        how="left",
+        suffixes=("", "_baseline_src"),
+    ).merge(
+        comparison[key_cols + ["delta_stockout_days", "delta_unmet_qty", "delta_fill_rate", "delta_avg_inventory"]],
+        on=key_cols,
+        how="left",
+    )
+
+    accept_mask = (
+        deployed["delta_stockout_days"].fillna(0.0) <= 0.0
+    ) & (
+        deployed["delta_unmet_qty"].fillna(0.0) <= 0.0
+    ) & (
+        deployed["delta_fill_rate"].fillna(0.0) >= fill_rate_tolerance
+    )
+
+    reject_mask = ~accept_mask
+    deployed["deployment_status"] = "accepted"
+    deployed.loc[reject_mask, "deployment_status"] = "baseline_retained"
+
+    baseline_reorder_col = "reorder_point_units_baseline_src" if "reorder_point_units_baseline_src" in deployed.columns else "reorder_point_units"
+    baseline_safety_col = "safety_stock_units_baseline_src" if "safety_stock_units_baseline_src" in deployed.columns else "safety_stock_units"
+    baseline_production_col = "avg_production_qty_baseline_src" if "avg_production_qty_baseline_src" in deployed.columns else "avg_production_qty"
+
+    deployed.loc[reject_mask, "recommended_reorder_point_units"] = deployed.loc[reject_mask, baseline_reorder_col]
+    deployed.loc[reject_mask, "recommended_safety_stock_units"] = deployed.loc[reject_mask, baseline_safety_col]
+    deployed.loc[reject_mask, "recommended_production_rate_per_day"] = deployed.loc[reject_mask, baseline_production_col].fillna(0.0)
+    for col in [
+        "recommended_import_qty_per_day",
+        "recommended_export_qty_per_day",
+        "uncovered_import_need_qty_per_day",
+        "production_reduction_recommendation_qty_per_day",
+    ]:
+        if col in deployed.columns:
+            deployed.loc[reject_mask, col] = 0.0
+    for col in ["recommended_import_source_warehouse", "source_lead_time_days", "source_distance_km", "source_surplus_after_allocation"]:
+        if col in deployed.columns:
+            deployed.loc[reject_mask, col] = pd.NA
+
+    replacement_map = {
+        "recommended_service_cost": "baseline_service_cost",
+        "recommended_holding_cost": "baseline_holding_cost",
+        "recommended_perishability_risk_cost": "baseline_perishability_risk_cost",
+        "recommended_redistribution_cost": "baseline_redistribution_cost",
+        "recommended_total_cost_proxy": "baseline_total_cost_proxy",
+        "recommended_implied_service_level": "baseline_implied_service_level",
+    }
+    for target_col, source_col in replacement_map.items():
+        if target_col in deployed.columns and source_col in deployed.columns:
+            deployed.loc[reject_mask, target_col] = deployed.loc[reject_mask, source_col]
+
+    if "expected_total_cost_proxy_improvement" in deployed.columns and "baseline_total_cost_proxy" in deployed.columns and "recommended_total_cost_proxy" in deployed.columns:
+        deployed["expected_total_cost_proxy_improvement"] = (
+            deployed["baseline_total_cost_proxy"] - deployed["recommended_total_cost_proxy"]
+        )
+
+    if "production_posture" in deployed.columns:
+        deployed.loc[reject_mask, "production_posture"] = "baseline_retained"
+    if "production_posture_reason" in deployed.columns:
+        deployed.loc[
+            reject_mask,
+            "production_posture_reason",
+        ] = (
+            "Candidate recommendation underperformed baseline in replay service metrics, "
+            "so baseline policy is retained as deployed policy."
+        )
+
+    drop_cols = [col for col in deployed.columns if col.endswith("_baseline_src")]
+    if drop_cols:
+        deployed = deployed.drop(columns=drop_cols)
+    return deployed
