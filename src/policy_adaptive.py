@@ -62,6 +62,39 @@ def implied_cycle_service_level(
     return float(NormalDist().cdf(z_value))
 
 
+def _best_lower_production_rate(
+    avg_demand_qty: float,
+    avg_stock_qty: float,
+    recommended_safety_stock_units: float,
+    total_shipped_to_network_qty: float,
+    active_days: float,
+    configured_production_rate: float,
+    depletion_horizon_days: float = 21.0,
+) -> float:
+    """
+    Heuristic best lower production target.
+
+    Target output covers local demand plus observed average network outbound,
+    while burning down excess stock above the recommended safety target over a
+    finite horizon.
+    """
+    avg_demand_qty = max(float(avg_demand_qty), 0.0)
+    avg_stock_qty = max(float(avg_stock_qty), 0.0)
+    recommended_safety_stock_units = max(float(recommended_safety_stock_units), 0.0)
+    total_shipped_to_network_qty = max(float(total_shipped_to_network_qty), 0.0)
+    active_days = max(float(active_days), 1.0)
+    configured_production_rate = max(float(configured_production_rate), 0.0)
+    depletion_horizon_days = max(float(depletion_horizon_days), 1.0)
+
+    avg_network_outbound_per_day = total_shipped_to_network_qty / active_days
+    excess_stock_units = max(avg_stock_qty - recommended_safety_stock_units, 0.0)
+    stock_burn_down_per_day = excess_stock_units / depletion_horizon_days
+
+    target_rate = avg_demand_qty + avg_network_outbound_per_day - stock_burn_down_per_day
+    target_rate = min(max(target_rate, 0.0), configured_production_rate)
+    return float(np.ceil(target_rate))
+
+
 def recommend_production_posture(
     pair_row: pd.Series | dict,
     recommended_reorder_point_units: float,
@@ -79,8 +112,25 @@ def recommend_production_posture(
     stockout_rate = max(float(row.get("stockout_rate", 0.0) or 0.0), 0.0)
     total_shipped_to_network_qty = max(float(row.get("total_shipped_to_network_qty", 0.0) or 0.0), 0.0)
     total_production_qty = max(float(row.get("total_production_qty", 0.0) or 0.0), 0.0)
+    active_days = max(float(row.get("active_days", 1.0) or 1.0), 1.0)
 
-    effective_production_rate = avg_production_qty if avg_production_qty > 0 else configured_production_rate
+    # Hard constraint: no effective local production capability/activity means
+    # import-only recommendation (avoid misleading "pause" posture labels).
+    no_effective_local_production = (
+        configured_production_rate <= 0
+        or (avg_production_qty <= 0 and total_production_qty <= 0)
+    )
+    if no_effective_local_production:
+        return {
+            "production_posture": "no_local_production",
+            "recommended_production_rate_per_day": 0.0,
+            "production_posture_reason": "No effective local production is available for this pair, so it is forced to import-only.",
+        }
+
+    effective_production_rate = min(
+        configured_production_rate,
+        avg_production_qty if avg_production_qty > 0 else configured_production_rate,
+    )
     network_absorption_share = (
         total_shipped_to_network_qty / total_production_qty if total_production_qty > 0 else 0.0
     )
@@ -115,10 +165,18 @@ def recommend_production_posture(
         and network_absorption_share < 0.10
         and stockout_rate < 0.05
     ):
+        best_lower_rate = _best_lower_production_rate(
+            avg_demand_qty=avg_demand_qty,
+            avg_stock_qty=avg_stock_qty,
+            recommended_safety_stock_units=float(recommended_safety_stock_units),
+            total_shipped_to_network_qty=total_shipped_to_network_qty,
+            active_days=active_days,
+            configured_production_rate=configured_production_rate,
+        )
         return {
             "production_posture": "reduce_local_production",
-            "recommended_production_rate_per_day": float(np.ceil(avg_demand_qty)),
-            "production_posture_reason": "Inventory is above target and local production is running ahead of demand without meaningful network absorption.",
+            "recommended_production_rate_per_day": float(best_lower_rate),
+            "production_posture_reason": "Inventory is above target; production is reduced to a demand-plus-network target with gradual excess-stock burn-down.",
         }
 
     if stockout_rate > 0.10 and production_coverage < 0.9:
@@ -242,10 +300,214 @@ def _build_baseline_scaled_policy(
     }
 
 
+def _allocate_network_redistribution(
+    recommendations_df: pd.DataFrame,
+    pair_level_panel: pd.DataFrame,
+    warehouse_distances: pd.DataFrame | None,
+) -> pd.DataFrame:
+    """
+    Allocate SKU deficits to nearest warehouses with available surplus.
+
+    The allocation is based on recommended local production vs average local
+    demand. For each SKU, deficits are filled using routes sorted by lead time
+    and distance. Remaining unallocated surplus is flagged as a production
+    reduction opportunity.
+    """
+    result = recommendations_df.copy()
+
+    result["recommended_import_source_warehouse"] = pd.NA
+    result["recommended_import_qty_per_day"] = 0.0
+    result["recommended_export_qty_per_day"] = 0.0
+    result["source_lead_time_days"] = np.nan
+    result["source_distance_km"] = np.nan
+    result["source_surplus_after_allocation"] = 0.0
+    result["uncovered_import_need_qty_per_day"] = 0.0
+    result["production_reduction_recommendation_qty_per_day"] = 0.0
+
+    if warehouse_distances is None or warehouse_distances.empty:
+        return result
+
+    route_cols = [
+        "from_warehouse_id",
+        "to_warehouse_id",
+        "lead_time_days",
+        "distance_km",
+    ]
+    if not all(col in warehouse_distances.columns for col in route_cols):
+        return result
+
+    route_df = warehouse_distances[route_cols].dropna(subset=["from_warehouse_id", "to_warehouse_id"]).copy()
+    route_df = route_df.loc[route_df["from_warehouse_id"] != route_df["to_warehouse_id"]]
+    route_df["lead_time_days"] = pd.to_numeric(route_df["lead_time_days"], errors="coerce")
+    route_df["distance_km"] = pd.to_numeric(route_df["distance_km"], errors="coerce")
+    route_df = route_df.sort_values(["lead_time_days", "distance_km"], na_position="last")
+
+    enriched = result.merge(
+        pair_level_panel[["warehouse_id", "sku_id", "avg_demand_qty", "production_rate_per_day"]],
+        on=["warehouse_id", "sku_id"],
+        how="left",
+    )
+    enriched["avg_demand_qty"] = pd.to_numeric(enriched["avg_demand_qty"], errors="coerce").fillna(0.0)
+    enriched["production_rate_per_day"] = pd.to_numeric(
+        enriched["production_rate_per_day"], errors="coerce"
+    ).fillna(0.0)
+    enriched["recommended_production_rate_per_day"] = pd.to_numeric(
+        enriched["recommended_production_rate_per_day"], errors="coerce"
+    ).fillna(0.0)
+
+    zero_capacity_mask = enriched["production_rate_per_day"] <= 0
+    enriched.loc[zero_capacity_mask, "production_posture"] = "no_local_production"
+    enriched.loc[zero_capacity_mask, "recommended_production_rate_per_day"] = 0.0
+    enriched.loc[
+        zero_capacity_mask,
+        "production_posture_reason",
+    ] = "Configured local production capacity is zero, so this pair is forced to import-only."
+
+    for sku_id, sku_rows in enriched.groupby("sku_id", dropna=False):
+        wh_ids = sku_rows["warehouse_id"].tolist()
+        demand_map = {
+            row["warehouse_id"]: max(float(row["avg_demand_qty"]), 0.0)
+            for _, row in sku_rows.iterrows()
+        }
+        production_map = {
+            row["warehouse_id"]: min(
+                max(float(row["recommended_production_rate_per_day"]), 0.0),
+                max(float(row.get("production_rate_per_day", 0.0)), 0.0),
+            )
+            for _, row in sku_rows.iterrows()
+        }
+
+        surplus_remaining = {
+            wh_id: max(production_map[wh_id] - demand_map[wh_id], 0.0)
+            for wh_id in wh_ids
+        }
+        deficit_remaining = {
+            wh_id: max(demand_map[wh_id] - production_map[wh_id], 0.0)
+            for wh_id in wh_ids
+        }
+
+        allocations: list[dict[str, float | str]] = []
+
+        for to_wh in wh_ids:
+            needed = deficit_remaining[to_wh]
+            if needed <= 0:
+                continue
+
+            candidate_routes = route_df.loc[
+                (route_df["to_warehouse_id"] == to_wh)
+                & (route_df["from_warehouse_id"].isin(wh_ids))
+            ]
+
+            for _, route in candidate_routes.iterrows():
+                if needed <= 0:
+                    break
+                from_wh = route["from_warehouse_id"]
+                available = surplus_remaining.get(from_wh, 0.0)
+                if available <= 0:
+                    continue
+
+                allocated_qty = min(available, needed)
+                if allocated_qty <= 0:
+                    continue
+
+                surplus_remaining[from_wh] = available - allocated_qty
+                needed -= allocated_qty
+
+                allocations.append(
+                    {
+                        "sku_id": sku_id,
+                        "from_warehouse_id": from_wh,
+                        "to_warehouse_id": to_wh,
+                        "allocated_qty": float(allocated_qty),
+                        "lead_time_days": float(route["lead_time_days"])
+                        if pd.notna(route["lead_time_days"])
+                        else np.nan,
+                        "distance_km": float(route["distance_km"])
+                        if pd.notna(route["distance_km"])
+                        else np.nan,
+                    }
+                )
+
+            deficit_remaining[to_wh] = needed
+
+        alloc_df = pd.DataFrame(allocations)
+
+        for wh_id in wh_ids:
+            row_selector = (enriched["sku_id"] == sku_id) & (enriched["warehouse_id"] == wh_id)
+
+            if not alloc_df.empty:
+                inbound_alloc = alloc_df.loc[alloc_df["to_warehouse_id"] == wh_id].copy()
+                outbound_alloc = alloc_df.loc[alloc_df["from_warehouse_id"] == wh_id].copy()
+            else:
+                inbound_alloc = pd.DataFrame()
+                outbound_alloc = pd.DataFrame()
+
+            total_inbound = float(inbound_alloc["allocated_qty"].sum()) if not inbound_alloc.empty else 0.0
+            total_outbound = float(outbound_alloc["allocated_qty"].sum()) if not outbound_alloc.empty else 0.0
+
+            enriched.loc[row_selector, "recommended_import_qty_per_day"] = total_inbound
+            enriched.loc[row_selector, "recommended_export_qty_per_day"] = total_outbound
+            enriched.loc[row_selector, "uncovered_import_need_qty_per_day"] = float(deficit_remaining[wh_id])
+            enriched.loc[row_selector, "source_surplus_after_allocation"] = float(surplus_remaining[wh_id])
+
+            if not inbound_alloc.empty:
+                best_inbound = inbound_alloc.sort_values(["lead_time_days", "distance_km"], na_position="last").iloc[0]
+                enriched.loc[row_selector, "recommended_import_source_warehouse"] = best_inbound["from_warehouse_id"]
+                enriched.loc[row_selector, "source_lead_time_days"] = best_inbound["lead_time_days"]
+                enriched.loc[row_selector, "source_distance_km"] = best_inbound["distance_km"]
+
+            reduction_qty = max(float(surplus_remaining[wh_id]), 0.0)
+            enriched.loc[row_selector, "production_reduction_recommendation_qty_per_day"] = reduction_qty
+
+            if reduction_qty > 0:
+                new_rate = max(production_map[wh_id] - reduction_qty, 0.0)
+                enriched.loc[row_selector, "recommended_production_rate_per_day"] = float(np.ceil(new_rate))
+                posture = str(enriched.loc[row_selector, "production_posture"].iloc[0])
+                if posture in {"maintain_local_production", "increase_local_production"}:
+                    enriched.loc[row_selector, "production_posture"] = "reduce_local_production"
+                    enriched.loc[
+                        row_selector,
+                        "production_posture_reason",
+                    ] = (
+                        "This warehouse has persistent net surplus after nearest-neighbor redistribution; "
+                        "reducing local production is recommended."
+                    )
+
+    return enriched[result.columns.tolist() + [
+        "recommended_import_source_warehouse",
+        "recommended_import_qty_per_day",
+        "recommended_export_qty_per_day",
+        "source_lead_time_days",
+        "source_distance_km",
+        "source_surplus_after_allocation",
+        "uncovered_import_need_qty_per_day",
+        "production_reduction_recommendation_qty_per_day",
+    ]]
+
+
+def _ensure_posture_consistency(recommendations_df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Final safeguard: ensure production posture is consistent with recommended production rate.
+    If recommended production is 0, posture must be 'no_local_production' (import-only).
+    """
+    result = recommendations_df.copy()
+    
+    # For any row where recommended production is effectively zero, ensure posture is import-only
+    zero_prod_mask = result["recommended_production_rate_per_day"] <= 0.01
+    result.loc[zero_prod_mask, "production_posture"] = "no_local_production"
+    result.loc[
+        zero_prod_mask, 
+        "production_posture_reason"
+    ] = "Recommended production is zero or near-zero; this pair is import-only."
+    
+    return result
+
+
 def recommend_policy_by_cost_proxy(
     pair_level_panel: pd.DataFrame,
     search_config: PolicySearchConfig | None = None,
     cost_config: CostProxyConfig | None = None,
+    warehouse_distances: pd.DataFrame | None = None,
 ) -> pd.DataFrame:
     """
     Search candidate trigger-to-target inventory policies and keep the one that minimizes
@@ -382,4 +644,10 @@ def recommend_policy_by_cost_proxy(
             }
         )
 
-    return pd.DataFrame(recommendations)
+    recommendations_df = pd.DataFrame(recommendations)
+    allocated_recommendations = _allocate_network_redistribution(
+        recommendations_df=recommendations_df,
+        pair_level_panel=pair_level_panel,
+        warehouse_distances=warehouse_distances,
+    )
+    return _ensure_posture_consistency(allocated_recommendations)

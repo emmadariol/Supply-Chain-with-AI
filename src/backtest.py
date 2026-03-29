@@ -1,6 +1,29 @@
 import pandas as pd
 from src.metrics import pair_policy_cost_components, CostProxyConfig
 
+
+def _is_likely_cumulative(series: pd.Series) -> bool:
+    """Heuristic check for cumulative-style time series."""
+    s = pd.to_numeric(series, errors="coerce").dropna()
+    if len(s) < 5:
+        return False
+    diffs = s.diff().dropna()
+    if diffs.empty:
+        return False
+    non_decreasing_share = float((diffs >= 0).mean())
+    total_growth = float(s.iloc[-1] - s.iloc[0])
+    typical_step = float(diffs.abs().median()) if pd.notna(diffs.abs().median()) else 0.0
+    return non_decreasing_share >= 0.97 and total_growth > 0 and typical_step >= 0
+
+
+def _to_daily_increments(series: pd.Series) -> pd.Series:
+    """Convert cumulative values to daily increments with non-negative clipping."""
+    s = pd.to_numeric(series, errors="coerce")
+    inc = s.diff()
+    if len(inc) > 0:
+        inc.iloc[0] = s.iloc[0] if pd.notna(s.iloc[0]) else 0.0
+    return inc.fillna(0.0).clip(lower=0.0)
+
 def simulate_and_score_policies(
     pair_level_panel: pd.DataFrame, 
     cost_config: CostProxyConfig
@@ -42,8 +65,16 @@ def simulate_inventory_path(daily_demand: pd.DataFrame, policy: pd.DataFrame) ->
     results = []
 
     for (wh_id, sku_id), group in df.groupby(["warehouse_id", "sku_id"]):
+        group = group.sort_values("day_index").copy()
+
+        for flow_col in ["production_qty", "received_qty", "shipped_to_network_qty"]:
+            if flow_col in group.columns and _is_likely_cumulative(group[flow_col]):
+                group[flow_col] = _to_daily_increments(group[flow_col])
+
+        stock_is_cumulative = "stock_qty" in group.columns and _is_likely_cumulative(group["stock_qty"])
+
         first_observed_stock = group["stock_qty"].dropna()
-        if not first_observed_stock.empty:
+        if (not first_observed_stock.empty) and (not stock_is_cumulative):
             current_inventory = float(first_observed_stock.iloc[0])
         else:
             current_inventory = float(group["initial_stock_units"].iloc[0])
@@ -58,15 +89,29 @@ def simulate_inventory_path(daily_demand: pd.DataFrame, policy: pd.DataFrame) ->
             current_inventory += inbound_arrivals_qty
             pending_shipments = [s for s in pending_shipments if s[0] > day]
 
-            # Respect local production recorded in the historical series.
-            production_qty = row["production_qty"] if pd.notna(row.get("production_qty")) else 0
+            # Use policy-level production when provided; otherwise fall back to history.
+            production_qty = (
+                row["recommended_production_rate_per_day"]
+                if pd.notna(row.get("recommended_production_rate_per_day"))
+                else (row["production_qty"] if pd.notna(row.get("production_qty")) else 0)
+            )
             current_inventory += production_qty
 
-            # Respect observed outbound transfers to the network to avoid artificial stock build-up.
+            # Use policy-level export when provided; otherwise fall back to history.
             shipped_to_network_qty = (
-                row["shipped_to_network_qty"] if pd.notna(row.get("shipped_to_network_qty")) else 0
+                row["recommended_export_qty_per_day"]
+                if pd.notna(row.get("recommended_export_qty_per_day"))
+                else (row["shipped_to_network_qty"] if pd.notna(row.get("shipped_to_network_qty")) else 0)
             )
             current_inventory = max(current_inventory - shipped_to_network_qty, 0)
+
+            # Policy-level import can be modeled as regular inbound flow.
+            policy_import_qty = (
+                row["recommended_import_qty_per_day"]
+                if pd.notna(row.get("recommended_import_qty_per_day"))
+                else 0
+            )
+            current_inventory += policy_import_qty
 
             # Handle demand
             demand = row["demand_qty"] if pd.notna(row["demand_qty"]) else 0
@@ -89,6 +134,7 @@ def simulate_inventory_path(daily_demand: pd.DataFrame, policy: pd.DataFrame) ->
                 "sim_stockout_flag": 1 if current_inventory <= 0 and demand > 0 else 0,
                 "sim_production_qty": production_qty,
                 "sim_shipped_to_network_qty": shipped_to_network_qty,
+                "sim_policy_import_qty": policy_import_qty,
                 "sim_inbound_arrivals_qty": inbound_arrivals_qty,
                 "sim_order_qty": order_qty,
             })
