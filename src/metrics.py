@@ -270,22 +270,11 @@ def run_monte_carlo_simulation(
     horizon_days: int = 14,
     iterations: int = 1000,
     random_seed: int = 42,
-) -> tuple[float, list[float]]:
+) -> tuple[float, list[list[float]]]:
     """
-    Lightweight Monte Carlo replay for a trigger-to-target inventory policy.
-
-    Each iteration simulates a short daily inventory path with:
-    - daily demand draws from a clipped Normal distribution
-    - reorder trigger at `r_point`
-    - replenishment target at `s_stock`
-    - inbound orders arriving after `lead_time_days`
-
-    Returns:
-        prob_of_stockout:
-            Share of simulated paths with at least one stockout day.
-        ending_inventory_levels:
-            Final inventory position of each simulated path, useful for a
-            compact distribution chart in the app.
+    Improved Monte Carlo simulation for tracking daily paths.
+    Returns the stockout probability and a matrix (iterations x horizon_days)
+    with inventory trajectories.
     """
     avg_demand = max(float(avg_demand), 0.0)
     std_dev = max(float(std_dev), 0.0)
@@ -296,17 +285,18 @@ def run_monte_carlo_simulation(
     iterations = max(int(iterations), 1)
 
     if avg_demand == 0 and std_dev == 0:
-        return 0.0, [s_stock] * iterations
+        return 0.0, [[s_stock] * horizon_days for _ in range(iterations)]
 
     rng = np.random.default_rng(random_seed)
     lead_time_steps = max(int(round(lead_time_days)), 0)
     stockout_count = 0
-    ending_inventory_levels: list[float] = []
+    all_paths: list[list[float]] = []
 
     for _ in range(iterations):
         inventory = s_stock
         has_stockout = False
         pending_orders: dict[int, float] = {}
+        daily_path = []
 
         for day in range(horizon_days):
             inventory += pending_orders.pop(day, 0.0)
@@ -324,9 +314,11 @@ def run_monte_carlo_simulation(
                 if arrival_day < horizon_days:
                     pending_orders[arrival_day] = order_qty
 
+            daily_path.append(float(inventory))
+
         if has_stockout:
             stockout_count += 1
-        ending_inventory_levels.append(float(inventory))
+        all_paths.append(daily_path)
 
     prob_of_stockout = stockout_count / iterations
-    return float(prob_of_stockout), ending_inventory_levels
+    return float(prob_of_stockout), all_paths
