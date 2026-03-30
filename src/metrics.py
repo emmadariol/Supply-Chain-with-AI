@@ -311,7 +311,11 @@ def run_monte_carlo_simulation(
             if inventory <= r_point and not pending_orders:
                 order_qty = max(s_stock - inventory, 0.0)
                 arrival_day = day + lead_time_steps
-                if arrival_day < horizon_days:
+                if arrival_day <= day:
+                    # Guard against zero/negative lead-time edge cases so orders
+                    # are not dropped from the simulation state.
+                    inventory += order_qty
+                elif arrival_day < horizon_days:
                     pending_orders[arrival_day] = order_qty
 
             daily_path.append(float(inventory))

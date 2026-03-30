@@ -30,16 +30,16 @@ def load_parquet_dataset(dataset_name: str) -> pd.DataFrame:
     """Load a parquet dataset from the local data directory."""
     path = dataset_path(dataset_name)
     
-    # The test expects this specific check and message:
     if not path.exists():
         raise FileNotFoundError(f"Dataset not found: {path}")
         
     df = pd.read_parquet(path)
     
-    # Standardize IDs to strings to prevent the NaN issues we discussed
+    # Standardize IDs to strings
     for col in ["warehouse_id", "sku_id"]:
         if col in df.columns:
-            df[col] = df[col].astype(str).str.strip()
+            normalized = df[col].where(df[col].notna(), pd.NA).astype("string")
+            df[col] = normalized.str.strip()
             
     return df
 
