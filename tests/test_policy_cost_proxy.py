@@ -20,7 +20,7 @@ from src.policy_adaptive import (
 )
 
 
-def test_pair_policy_cost_components_adds_perishability_only_for_perishable_items() -> None:
+def test_pair_policy_cost_components_total_matches_sum_of_components() -> None:
     pair_row = pd.Series(
         {
             "avg_demand_qty": 10.0,
@@ -32,14 +32,13 @@ def test_pair_policy_cost_components_adds_perishability_only_for_perishable_item
             "unit_cost_eur": 5.0,
             "unit_weight_kg": 1.0,
             "production_rate_per_day": 0.0,
-            "perishable": True,
-            "shelf_life_days": 3.0,
         }
     )
 
     costs = pair_policy_cost_components(pair_row, reorder_point_units=20, safety_stock_units=80)
-    assert costs["perishability_risk_cost"] > 0
-    assert costs["total_cost_proxy"] > costs["holding_cost"]
+    assert costs["total_cost_proxy"] == pytest.approx(
+        costs["service_cost"] + costs["holding_cost"] + costs["redistribution_cost"]
+    )
 
 
 def test_recommend_policy_by_cost_proxy_returns_expected_columns() -> None:
@@ -866,12 +865,10 @@ def test_apply_replay_acceptance_filter_retains_baseline_when_service_worsens() 
                 "recommended_export_qty_per_day": 1.0,
                 "recommended_service_cost": 50.0,
                 "recommended_holding_cost": 5.0,
-                "recommended_perishability_risk_cost": 0.0,
                 "recommended_redistribution_cost": 1.0,
                 "recommended_total_cost_proxy": 56.0,
                 "baseline_service_cost": 10.0,
                 "baseline_holding_cost": 8.0,
-                "baseline_perishability_risk_cost": 0.0,
                 "baseline_redistribution_cost": 0.0,
                 "baseline_total_cost_proxy": 18.0,
                 "baseline_implied_service_level": 0.99,

@@ -13,7 +13,6 @@ class CostProxyConfig:
 
     stockout_penalty_multiplier: float = 5.0
     holding_rate_per_day: float = 0.002
-    perishability_base_weight: float = 30.0
     fixed_transfer_cost: float = 2.0
     variable_cost_per_ton_km: float = 0.2
     minimum_transfer_qty: float = 1.0
@@ -115,7 +114,6 @@ def pair_policy_cost_components(
     The objective combines:
     - service cost
     - holding cost
-    - perishability risk cost
     - redistribution cost
     """
     if config is None:
@@ -183,18 +181,6 @@ def pair_policy_cost_components(
         * active_days
     )
 
-    is_perishable = bool(row.get("perishable", False))
-    shelf_life_days = row.get("shelf_life_days")
-    excess_perishable_units = 0.0
-    perishability_weight = 0.0
-    perishability_risk_cost = 0.0
-
-    if is_perishable and pd.notna(shelf_life_days) and float(shelf_life_days) > 0:
-        saleable_units_before_expiry = avg_demand_qty * float(shelf_life_days)
-        excess_perishable_units = max(avg_inventory_proxy_units - saleable_units_before_expiry, 0.0)
-        perishability_weight = config.perishability_base_weight / float(shelf_life_days)
-        perishability_risk_cost = excess_perishable_units * unit_cost_eur * perishability_weight
-
     transfer_dependency = _transfer_dependency_factor(avg_demand_qty, production_rate_per_day)
     transferred_ton_km = (
         expected_replenishment_events
@@ -209,19 +195,16 @@ def pair_policy_cost_components(
         + transferred_ton_km * config.variable_cost_per_ton_km
     )
 
-    total_cost_proxy = service_cost + holding_cost + perishability_risk_cost + redistribution_cost
+    total_cost_proxy = service_cost + holding_cost + redistribution_cost
 
     return {
         "service_cost": float(service_cost),
         "holding_cost": float(holding_cost),
-        "perishability_risk_cost": float(perishability_risk_cost),
         "redistribution_cost": float(redistribution_cost),
         "total_cost_proxy": float(total_cost_proxy),
         "expected_shortage_units_per_cycle": float(shortage_per_cycle_units),
         "expected_replenishment_events": float(expected_replenishment_events),
         "avg_inventory_proxy_units": float(avg_inventory_proxy_units),
-        "excess_perishable_units": float(excess_perishable_units),
-        "perishability_weight": float(perishability_weight),
         "transfer_dependency_factor": float(transfer_dependency),
         "warehouse_isolation_factor": float(isolation_factor),
         "transferred_ton_km_proxy": float(transferred_ton_km),

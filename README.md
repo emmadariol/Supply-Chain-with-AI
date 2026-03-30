@@ -69,6 +69,16 @@ pip install -r requirements.txt
 streamlit run app/streamlit_app.py
 ```
 
+### CUDA-auto environment (optional)
+
+Use this when you want CUDA-capable dependencies where available, with CPU fallback on machines without GPU support.
+
+```bash
+conda env create -f environment.cuda-auto.yml
+conda activate supply-chain-ai-cuda-auto
+streamlit run app/streamlit_app.py
+```
+
 ## Planned workflow
 
 1. Audit dataset quality and logical consistency.
