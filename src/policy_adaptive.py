@@ -291,6 +291,46 @@ def recommend_production_posture(
     }
 
 
+def _enforce_milp_production_guardrail(
+    *,
+    pair_row: pd.Series | dict,
+    recommended_reorder_point_units: float,
+    recommended_safety_stock_units: float,
+    milp_production_rate_per_day: float,
+    milp_posture: str,
+    milp_posture_reason: str,
+) -> tuple[float, str, str]:
+    """
+    Apply the rule-based production posture as a post-solve guardrail for MILP output.
+
+    The MILP can return a production plan that is mathematically feasible but
+    operationally too aggressive for chronic-overstock pairs. Reuse the same
+    posture heuristics used elsewhere and only override the MILP when the
+    heuristic recommends a lower, safer production posture.
+    """
+    guarded_rate = max(float(milp_production_rate_per_day), 0.0)
+    posture = str(milp_posture)
+    reason = str(milp_posture_reason)
+
+    heuristic = recommend_production_posture(
+        pair_row=pair_row,
+        recommended_reorder_point_units=recommended_reorder_point_units,
+        recommended_safety_stock_units=recommended_safety_stock_units,
+    )
+    heuristic_rate = max(float(heuristic["recommended_production_rate_per_day"]), 0.0)
+    heuristic_posture = str(heuristic["production_posture"])
+    heuristic_reason = str(heuristic["production_posture_reason"])
+
+    if heuristic_posture in {"reduce_local_production", "no_local_production"} and heuristic_rate < guarded_rate:
+        return (
+            heuristic_rate,
+            heuristic_posture,
+            f"{heuristic_reason} Applied MILP production guardrail to avoid an overly aggressive production plan.",
+        )
+
+    return guarded_rate, posture, reason
+
+
 def recommend_policy(
     demand_features: pd.DataFrame,
     lead_times: pd.DataFrame,
@@ -1322,8 +1362,14 @@ def _integrated_milp_rows_for_sku(
             milp_posture = "maintain_local_production"
             milp_posture_reason = "Integrated optimization keeps local production close to observed levels."
 
-        posture = milp_posture
-        posture_reason = milp_posture_reason
+        avg_production_rate, posture, posture_reason = _enforce_milp_production_guardrail(
+            pair_row=pair_row,
+            recommended_reorder_point_units=rec_reorder,
+            recommended_safety_stock_units=rec_safety,
+            milp_production_rate_per_day=avg_production_rate,
+            milp_posture=milp_posture,
+            milp_posture_reason=milp_posture_reason,
+        )
 
         baseline_components = pair_policy_cost_components(
             pair_row=pair_row,
