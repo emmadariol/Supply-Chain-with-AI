@@ -1,3 +1,7 @@
+import os
+from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
+
 import pandas as pd
 from src.metrics import pair_policy_cost_components, CostProxyConfig
 
@@ -37,6 +41,110 @@ def _round_nonnegative_units(value: float | int | None) -> int:
         return 0
     return int(max(round(numeric_value), 0))
 
+
+def _resolve_replay_n_jobs(n_jobs: int | None) -> int:
+    """Normalize requested workers for replay simulation."""
+    try:
+        parsed = int(n_jobs) if n_jobs is not None else 1
+    except (TypeError, ValueError):
+        parsed = 1
+    if parsed <= 1:
+        return 1
+    cpu_count = os.cpu_count() or 1
+    return max(1, min(parsed, cpu_count))
+
+
+def _simulate_inventory_group(group: pd.DataFrame) -> list[dict[str, object]]:
+    """Replay one (warehouse_id, sku_id) path and return row-wise simulation outputs."""
+    group = group.sort_values("day_index").copy()
+    wh_id = group["warehouse_id"].iloc[0]
+    sku_id = group["sku_id"].iloc[0]
+    group_results: list[dict[str, object]] = []
+
+    for flow_col in ["production_qty", "received_qty", "shipped_to_network_qty"]:
+        if flow_col in group.columns and _is_likely_cumulative(group[flow_col]):
+            group[flow_col] = _to_daily_increments(group[flow_col])
+
+    stock_is_cumulative = "stock_qty" in group.columns and _is_likely_cumulative(group["stock_qty"])
+
+    first_observed_stock = group["stock_qty"].dropna()
+    if (not first_observed_stock.empty) and (not stock_is_cumulative):
+        current_inventory = float(first_observed_stock.iloc[0])
+    else:
+        current_inventory = float(group["initial_stock_units"].iloc[0])
+    lead_time = int(group["lead_time_days"].iloc[0]) if "lead_time_days" in group.columns else 2
+    pending_shipments: dict[int | float, float] = {}
+    pending_policy_imports: dict[int | float, float] = {}
+
+    for _, row in group.iterrows():
+        day = row["day_index"]
+        inbound_arrivals_qty = float(pending_shipments.pop(day, 0.0))
+        policy_import_arrivals_qty = float(pending_policy_imports.pop(day, 0.0))
+        current_inventory += inbound_arrivals_qty + policy_import_arrivals_qty
+
+        production_qty = (
+            row["recommended_production_rate_per_day"]
+            if pd.notna(row.get("recommended_production_rate_per_day"))
+            else (row["production_qty"] if pd.notna(row.get("production_qty")) else 0)
+        )
+        production_qty = _round_nonnegative_units(production_qty)
+        current_inventory += production_qty
+
+        shipped_to_network_qty = (
+            row["recommended_export_qty_per_day"]
+            if pd.notna(row.get("recommended_export_qty_per_day"))
+            else (row["shipped_to_network_qty"] if pd.notna(row.get("shipped_to_network_qty")) else 0)
+        )
+        shipped_to_network_qty = _round_nonnegative_units(shipped_to_network_qty)
+        current_inventory = max(current_inventory - shipped_to_network_qty, 0)
+
+        policy_import_qty = 0
+        policy_import_lead_time = (
+            int(row["policy_import_lead_time_days"])
+            if pd.notna(row.get("policy_import_lead_time_days"))
+            else lead_time
+        )
+
+        demand = row["demand_qty"] if pd.notna(row["demand_qty"]) else 0
+        actual_sales = min(current_inventory, demand)
+        unmet = demand - actual_sales
+        current_inventory -= actual_sales
+
+        rop = row["reorder_point_units"]
+        ss = row["safety_stock_units"]
+        order_qty = 0
+        configured_import_support = _round_nonnegative_units(row.get("recommended_import_qty_per_day"))
+        if current_inventory <= rop and not pending_shipments and not pending_policy_imports:
+            order_qty = _round_nonnegative_units(max(ss - current_inventory, 0))
+            if order_qty > 0:
+                if configured_import_support > 0:
+                    policy_import_qty = order_qty
+                    arrival_day = day + max(policy_import_lead_time, 1)
+                    pending_policy_imports[arrival_day] = (
+                        pending_policy_imports.get(arrival_day, 0.0) + policy_import_qty
+                    )
+                else:
+                    arrival_day = day + lead_time
+                    pending_shipments[arrival_day] = pending_shipments.get(arrival_day, 0.0) + order_qty
+
+        group_results.append(
+            {
+                "day_index": day,
+                "warehouse_id": wh_id,
+                "sku_id": sku_id,
+                "sim_stock_qty": current_inventory,
+                "sim_unmet_qty": unmet,
+                "sim_stockout_flag": 1 if current_inventory <= 0 and demand > 0 else 0,
+                "sim_production_qty": production_qty,
+                "sim_shipped_to_network_qty": shipped_to_network_qty,
+                "sim_policy_import_qty": policy_import_qty,
+                "sim_policy_import_arrivals_qty": policy_import_arrivals_qty,
+                "sim_inbound_arrivals_qty": inbound_arrivals_qty,
+                "sim_order_qty": order_qty,
+            }
+        )
+    return group_results
+
 def simulate_and_score_policies(
     pair_level_panel: pd.DataFrame, 
     cost_config: CostProxyConfig
@@ -66,104 +174,39 @@ def simulate_and_score_policies(
         })
     return pd.DataFrame(results)
 
-def simulate_inventory_path(daily_demand: pd.DataFrame, policy: pd.DataFrame) -> pd.DataFrame:
+def simulate_inventory_path(
+    daily_demand: pd.DataFrame,
+    policy: pd.DataFrame,
+    n_jobs: int = 1,
+) -> pd.DataFrame:
     """
     Simplified day-by-day replay for inventory charts.
 
     The replay respects local production from the historical daily table, while
     inbound replenishment is generated by the candidate policy itself.
+    Use ``n_jobs > 1`` to parallelize replay across warehouse-SKU groups.
     """
     df = daily_demand.merge(policy, on=["warehouse_id", "sku_id"], how="left")
     df = df.sort_values(["warehouse_id", "sku_id", "day_index"])
-    results = []
+    groups = [group for _, group in df.groupby(["warehouse_id", "sku_id"], sort=False)]
+    if not groups:
+        return pd.DataFrame()
 
-    for (wh_id, sku_id), group in df.groupby(["warehouse_id", "sku_id"]):
-        group = group.sort_values("day_index").copy()
+    resolved_n_jobs = _resolve_replay_n_jobs(n_jobs)
+    if resolved_n_jobs > 1 and len(groups) > 1:
+        max_workers = min(resolved_n_jobs, len(groups))
+        chunksize = max(1, len(groups) // (max_workers * 4))
+        try:
+            with ProcessPoolExecutor(max_workers=max_workers) as executor:
+                grouped_results = list(executor.map(_simulate_inventory_group, groups, chunksize=chunksize))
+        except (PermissionError, OSError, RuntimeError, BrokenProcessPool):
+            # Fall back to serial replay in constrained environments where
+            # multiprocessing primitives are unavailable.
+            grouped_results = [_simulate_inventory_group(group) for group in groups]
+    else:
+        grouped_results = [_simulate_inventory_group(group) for group in groups]
 
-        for flow_col in ["production_qty", "received_qty", "shipped_to_network_qty"]:
-            if flow_col in group.columns and _is_likely_cumulative(group[flow_col]):
-                group[flow_col] = _to_daily_increments(group[flow_col])
-
-        stock_is_cumulative = "stock_qty" in group.columns and _is_likely_cumulative(group["stock_qty"])
-
-        first_observed_stock = group["stock_qty"].dropna()
-        if (not first_observed_stock.empty) and (not stock_is_cumulative):
-            current_inventory = float(first_observed_stock.iloc[0])
-        else:
-            current_inventory = float(group["initial_stock_units"].iloc[0])
-        lead_time = int(group["lead_time_days"].iloc[0]) if "lead_time_days" in group.columns else 2
-        pending_shipments: dict[int | float, float] = {}
-        pending_policy_imports: dict[int | float, float] = {}
-
-        for _, row in group.iterrows():
-            day = row["day_index"]
-            # Handle arrivals
-            inbound_arrivals_qty = float(pending_shipments.pop(day, 0.0))
-            policy_import_arrivals_qty = float(pending_policy_imports.pop(day, 0.0))
-            current_inventory += inbound_arrivals_qty + policy_import_arrivals_qty
-
-            # Use policy-level production when provided; otherwise fall back to history.
-            production_qty = (
-                row["recommended_production_rate_per_day"]
-                if pd.notna(row.get("recommended_production_rate_per_day"))
-                else (row["production_qty"] if pd.notna(row.get("production_qty")) else 0)
-            )
-            production_qty = _round_nonnegative_units(production_qty)
-            current_inventory += production_qty
-
-            # Use policy-level export when provided; otherwise fall back to history.
-            shipped_to_network_qty = (
-                row["recommended_export_qty_per_day"]
-                if pd.notna(row.get("recommended_export_qty_per_day"))
-                else (row["shipped_to_network_qty"] if pd.notna(row.get("shipped_to_network_qty")) else 0)
-            )
-            shipped_to_network_qty = _round_nonnegative_units(shipped_to_network_qty)
-            current_inventory = max(current_inventory - shipped_to_network_qty, 0)
-
-            # Policy-level imports are treated as the replenishment source when
-            # a pair is import-supported, not as a free standing daily inflow.
-            policy_import_qty = 0
-            policy_import_lead_time = (
-                int(row["policy_import_lead_time_days"])
-                if pd.notna(row.get("policy_import_lead_time_days"))
-                else lead_time
-            )
-
-            # Handle demand
-            demand = row["demand_qty"] if pd.notna(row["demand_qty"]) else 0
-            actual_sales = min(current_inventory, demand)
-            unmet = demand - actual_sales
-            current_inventory -= actual_sales
-
-            # Reorder logic
-            rop = row["reorder_point_units"]
-            ss = row["safety_stock_units"]
-            order_qty = 0
-            configured_import_support = _round_nonnegative_units(row.get("recommended_import_qty_per_day"))
-            if current_inventory <= rop and not pending_shipments and not pending_policy_imports:
-                order_qty = _round_nonnegative_units(max(ss - current_inventory, 0))
-                if order_qty > 0:
-                    if configured_import_support > 0:
-                        policy_import_qty = order_qty
-                        arrival_day = day + max(policy_import_lead_time, 1)
-                        pending_policy_imports[arrival_day] = (
-                            pending_policy_imports.get(arrival_day, 0.0) + policy_import_qty
-                        )
-                    else:
-                        arrival_day = day + lead_time
-                        pending_shipments[arrival_day] = pending_shipments.get(arrival_day, 0.0) + order_qty
-
-            results.append({
-                "day_index": day, "warehouse_id": wh_id, "sku_id": sku_id,
-                "sim_stock_qty": current_inventory, "sim_unmet_qty": unmet,
-                "sim_stockout_flag": 1 if current_inventory <= 0 and demand > 0 else 0,
-                "sim_production_qty": production_qty,
-                "sim_shipped_to_network_qty": shipped_to_network_qty,
-                "sim_policy_import_qty": policy_import_qty,
-                "sim_policy_import_arrivals_qty": policy_import_arrivals_qty,
-                "sim_inbound_arrivals_qty": inbound_arrivals_qty,
-                "sim_order_qty": order_qty,
-            })
+    results = [row for group_rows in grouped_results for row in group_rows]
     return pd.DataFrame(results)
 
 
@@ -270,15 +313,17 @@ def compare_policy_backtests(
     daily_demand: pd.DataFrame,
     baseline_policy: pd.DataFrame,
     recommended_policy: pd.DataFrame,
+    n_jobs: int = 1,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Replay baseline and recommended policies and return:
     - baseline simulation path
     - recommended simulation path
     - pair-level comparison table
+    ``n_jobs`` is forwarded to ``simulate_inventory_path``.
     """
-    baseline_sim = simulate_inventory_path(daily_demand, baseline_policy)
-    recommended_sim = simulate_inventory_path(daily_demand, recommended_policy)
+    baseline_sim = simulate_inventory_path(daily_demand, baseline_policy, n_jobs=n_jobs)
+    recommended_sim = simulate_inventory_path(daily_demand, recommended_policy, n_jobs=n_jobs)
 
     baseline_summary = summarize_policy_simulation(baseline_sim, daily_demand).rename(
         columns={
@@ -328,13 +373,14 @@ def compare_policy_to_baseline_summary(
     daily_demand: pd.DataFrame,
     baseline_summary: pd.DataFrame,
     recommended_policy: pd.DataFrame,
+    n_jobs: int = 1,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Replay only the recommended policy and compare it against a precomputed
     baseline summary. This avoids rerunning the baseline simulation repeatedly
-    during parameter calibration.
+    during parameter calibration. ``n_jobs`` is forwarded to replay execution.
     """
-    recommended_sim = simulate_inventory_path(daily_demand, recommended_policy)
+    recommended_sim = simulate_inventory_path(daily_demand, recommended_policy, n_jobs=n_jobs)
     recommended_summary = summarize_policy_simulation(recommended_sim, daily_demand).rename(
         columns={
             "simulated_stockout_days": "recommended_stockout_days",
@@ -386,7 +432,6 @@ def apply_replay_acceptance_filter(
         "avg_production_qty",
         "baseline_service_cost",
         "baseline_holding_cost",
-        "baseline_perishability_risk_cost",
         "baseline_redistribution_cost",
         "baseline_total_cost_proxy",
         "baseline_implied_service_level",
@@ -437,7 +482,6 @@ def apply_replay_acceptance_filter(
     replacement_map = {
         "recommended_service_cost": "baseline_service_cost",
         "recommended_holding_cost": "baseline_holding_cost",
-        "recommended_perishability_risk_cost": "baseline_perishability_risk_cost",
         "recommended_redistribution_cost": "baseline_redistribution_cost",
         "recommended_total_cost_proxy": "baseline_total_cost_proxy",
         "recommended_implied_service_level": "baseline_implied_service_level",

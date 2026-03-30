@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -172,13 +173,14 @@ def load_saved_selected_policy_config() -> dict[str, float]:
 def compute_baseline_summary(
     panel: pd.DataFrame,
     demand: pd.DataFrame,
+    n_jobs: int = 1,
 ) -> pd.DataFrame:
     baseline_policy = build_policy_frame_from_panel(
         panel,
         reorder_point_col="reorder_point_units",
         safety_stock_col="safety_stock_units",
     )
-    baseline_sim = simulate_inventory_path(demand, baseline_policy)
+    baseline_sim = simulate_inventory_path(demand, baseline_policy, n_jobs=n_jobs)
     return summarize_policy_simulation(baseline_sim, demand).rename(
         columns={
             "simulated_stockout_days": "baseline_stockout_days",
@@ -196,6 +198,7 @@ def compute_advanced_deployed_recommendations(
     panel: pd.DataFrame,
     demand: pd.DataFrame,
     distances: pd.DataFrame,
+    baseline_summary: pd.DataFrame,
     target_service_level: float | None,
     stockout_penalty: float,
     holding_rate: float,
@@ -209,6 +212,7 @@ def compute_advanced_deployed_recommendations(
     milp_time_limit_seconds: float,
     milp_relative_gap: float,
     enforce_route_fixed_costs: bool,
+    n_jobs: int = 1,
 ) -> pd.DataFrame:
     cost_config = CostProxyConfig(
         stockout_penalty_multiplier=float(stockout_penalty),
@@ -236,7 +240,6 @@ def compute_advanced_deployed_recommendations(
         target_service_level=target_service_level,
     )
 
-    baseline_summary = compute_baseline_summary(panel=panel, demand=demand)
     recommended_panel = panel.merge(recommendations, on=["warehouse_id", "sku_id"], how="left")
     recommended_policy = build_policy_frame_from_panel(
         recommended_panel,
@@ -252,6 +255,7 @@ def compute_advanced_deployed_recommendations(
         daily_demand=demand,
         baseline_summary=baseline_summary,
         recommended_policy=recommended_policy,
+        n_jobs=n_jobs,
     )
     return apply_replay_acceptance_filter(
         pair_level_panel=panel,
@@ -457,6 +461,9 @@ except Exception as e:
     st.error(f"Data Load Error: {e}")
     st.stop()
 
+default_replay_n_jobs = max((os.cpu_count() or 1) - 1, 1)
+replay_n_jobs = default_replay_n_jobs
+
 # --- SIDEBAR: OPERATOR CONTROLS ---
 st.sidebar.title("Operator Controls")
 run_mode = st.sidebar.radio(
@@ -632,6 +639,15 @@ else:
         value=default_milp_gap,
         key="adv_milp_gap",
     )
+    replay_n_jobs = st.sidebar.slider(
+        "Replay CPU workers",
+        min_value=1,
+        max_value=max(1, os.cpu_count() or 1),
+        step=1,
+        value=default_replay_n_jobs,
+        key="adv_replay_n_jobs",
+        help="Number of CPU processes used for replay validation in backtest simulation.",
+    )
     enforce_route_fixed_costs = st.sidebar.toggle(
         "Enforce fixed route costs",
         value=default_enforce_route_fixed_costs,
@@ -643,6 +659,12 @@ else:
         "Run Advanced Optimization",
         type="primary",
         use_container_width=True,
+    )
+
+    baseline_summary = compute_baseline_summary(
+        panel=data["panel"],
+        demand=data["demand"],
+        n_jobs=replay_n_jobs,
     )
 
     signature = (
@@ -659,6 +681,7 @@ else:
         round(float(milp_time_limit), 6),
         round(float(milp_gap), 6),
         bool(enforce_route_fixed_costs),
+        int(replay_n_jobs),
     )
     has_cached_advanced = "advanced_deployed_recs" in st.session_state
     cached_signature = st.session_state.get("advanced_signature")
@@ -671,6 +694,7 @@ else:
                 panel=data["panel"],
                 demand=data["demand"],
                 distances=data["distances"],
+                baseline_summary=baseline_summary,
                 target_service_level=target_service_level_for_solver,
                 stockout_penalty=stockout_p,
                 holding_rate=hold_rate,
@@ -684,6 +708,7 @@ else:
                 milp_time_limit_seconds=milp_time_limit,
                 milp_relative_gap=milp_gap,
                 enforce_route_fixed_costs=enforce_route_fixed_costs,
+                n_jobs=replay_n_jobs,
             )
         st.session_state["advanced_deployed_recs"] = deployed_recs
         st.session_state["advanced_signature"] = signature
