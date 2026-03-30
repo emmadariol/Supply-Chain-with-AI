@@ -15,27 +15,40 @@ PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_TABLE_DIR = PROJECT_ROOT / "outputs" / "tables"
 SAVED_DAILY_DEMAND_PATH = OUTPUT_TABLE_DIR / "daily_demand_clean.parquet"
 SAVED_PAIR_PANEL_PATH = OUTPUT_TABLE_DIR / "pair_level_panel.parquet"
-SAVED_DEPLOYED_RECS_PATH = OUTPUT_TABLE_DIR / "deployed_recommendations.parquet"
-SAVED_SELECTED_CONFIG_PATH = OUTPUT_TABLE_DIR / "selected_policy_config.json"
+SAVED_DEPLOYED_RECS_PATH = OUTPUT_TABLE_DIR / "integrated_milp_deployed_recommendations.parquet"
+SAVED_SELECTED_CONFIG_PATH = OUTPUT_TABLE_DIR / "integrated_milp_selected_config.json"
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
+DEFAULT_PRECOMPUTED_MILP_CONFIG = {
+    "policy_mode": "integrated_milp_precomputed",
+    "target_service_level": 0.98,
+    "stockout_penalty_multiplier": 10.0,
+    "holding_rate_per_day": 0.002,
+    "fixed_transfer_cost": 2.0,
+    "variable_cost_per_ton_km": 0.2,
+    "minimum_transfer_qty": 1.0,
+    "isolation_penalty_weight": 0.5,
+    "lead_time_normalizer_days": 3.0,
+    "distance_normalizer_km": 400.0,
+    "milp_horizon_days": 28,
+    "milp_time_limit_seconds": 20.0,
+    "milp_relative_gap": 0.01,
+    "enforce_route_fixed_costs": True,
+}
+
 # --- PROJECT IMPORTS ---
-from src.metrics import run_monte_carlo_simulation, CostProxyConfig
-from src.backtest import simulate_inventory_path
+from src.metrics import CostProxyConfig, run_monte_carlo_simulation
 from src.backtest import (
     apply_replay_acceptance_filter,
     build_policy_frame_from_panel,
-    compare_policy_backtests,
+    compare_policy_to_baseline_summary,
+    simulate_inventory_path,
+    summarize_policy_simulation,
 )
 from src.data_loading import load_parquet_dataset
 from src.demo_helpers import plot_policy_comparison, selector_options
-from src.policy_adaptive import (
-    IntegratedMILPConfig,
-    PolicySearchConfig,
-    recommend_policy_by_cost_proxy,
-    recommend_policy_by_integrated_milp,
-)
+from src.policy_adaptive import IntegratedMILPConfig, recommend_policy_by_integrated_milp
 from src.preprocessing import build_pair_level_panel, clean_daily_demand, normalize_policy_config
 
 # --- PAGE CONFIG ---
@@ -141,56 +154,89 @@ def load_project_data(prefer_saved_artifacts: bool = True):
 
 
 @st.cache_data
-def compute_recommendations(
-    panel: pd.DataFrame,
-    demand: pd.DataFrame,
-    distances: pd.DataFrame,
-    target_service_level: float,
-    stockout_penalty: float,
-    holding_rate: float,
-    perishability_weight: float,
-    fixed_transfer_cost: float,
-    variable_cost_per_ton_km: float,
-    isolation_penalty_weight: float,
-    policy_engine: str,
-    milp_horizon_days: int,
-) -> pd.DataFrame:
-    cost_config = CostProxyConfig(
-        stockout_penalty_multiplier=stockout_penalty,
-        holding_rate_per_day=holding_rate,
-        perishability_base_weight=perishability_weight,
-        fixed_transfer_cost=fixed_transfer_cost,
-        variable_cost_per_ton_km=variable_cost_per_ton_km,
-        isolation_penalty_weight=isolation_penalty_weight,
-    )
-    if policy_engine == "Integrated MILP (exact, slower)":
-        return recommend_policy_by_integrated_milp(
-            pair_level_panel=panel,
-            daily_demand=demand,
-            warehouse_distances=distances,
-            cost_config=cost_config,
-            milp_config=IntegratedMILPConfig(horizon_days=int(milp_horizon_days)),
-            target_service_level=None,
-        )
-    return recommend_policy_by_cost_proxy(
-        panel,
-        PolicySearchConfig(service_levels=(target_service_level,)),
-        cost_config,
-        distances,
-    )
+def load_saved_deployed_recommendations() -> pd.DataFrame:
+    return pd.read_parquet(SAVED_DEPLOYED_RECS_PATH)
 
 
 @st.cache_data
-def compute_deployed_recommendations(
+def load_saved_selected_policy_config() -> dict[str, float]:
+    config = DEFAULT_PRECOMPUTED_MILP_CONFIG.copy()
+    if SAVED_SELECTED_CONFIG_PATH.exists():
+        loaded = json.loads(SAVED_SELECTED_CONFIG_PATH.read_text())
+        if isinstance(loaded, dict):
+            config.update(loaded)
+    return config
+
+
+@st.cache_data
+def compute_baseline_summary(
     panel: pd.DataFrame,
     demand: pd.DataFrame,
-    recommendations: pd.DataFrame,
 ) -> pd.DataFrame:
     baseline_policy = build_policy_frame_from_panel(
         panel,
         reorder_point_col="reorder_point_units",
         safety_stock_col="safety_stock_units",
     )
+    baseline_sim = simulate_inventory_path(demand, baseline_policy)
+    return summarize_policy_simulation(baseline_sim, demand).rename(
+        columns={
+            "simulated_stockout_days": "baseline_stockout_days",
+            "simulated_unmet_qty": "baseline_unmet_qty",
+            "simulated_avg_inventory": "baseline_avg_inventory",
+            "simulated_total_import_arrivals": "baseline_total_import_arrivals",
+            "simulated_total_replenishment_arrivals": "baseline_total_replenishment_arrivals",
+            "simulated_fill_rate": "baseline_fill_rate",
+        }
+    )
+
+
+@st.cache_data
+def compute_advanced_deployed_recommendations(
+    panel: pd.DataFrame,
+    demand: pd.DataFrame,
+    distances: pd.DataFrame,
+    target_service_level: float | None,
+    stockout_penalty: float,
+    holding_rate: float,
+    fixed_transfer_cost: float,
+    variable_cost_per_ton_km: float,
+    minimum_transfer_qty: float,
+    isolation_penalty_weight: float,
+    lead_time_normalizer_days: float,
+    distance_normalizer_km: float,
+    milp_horizon_days: int,
+    milp_time_limit_seconds: float,
+    milp_relative_gap: float,
+    enforce_route_fixed_costs: bool,
+) -> pd.DataFrame:
+    cost_config = CostProxyConfig(
+        stockout_penalty_multiplier=float(stockout_penalty),
+        holding_rate_per_day=float(holding_rate),
+        fixed_transfer_cost=float(fixed_transfer_cost),
+        variable_cost_per_ton_km=float(variable_cost_per_ton_km),
+        minimum_transfer_qty=float(minimum_transfer_qty),
+        isolation_penalty_weight=float(isolation_penalty_weight),
+        lead_time_normalizer_days=float(lead_time_normalizer_days),
+        distance_normalizer_km=float(distance_normalizer_km),
+    )
+    milp_config = IntegratedMILPConfig(
+        horizon_days=int(milp_horizon_days),
+        time_limit_seconds=float(milp_time_limit_seconds),
+        mip_relative_gap=float(milp_relative_gap),
+        enforce_route_fixed_costs=bool(enforce_route_fixed_costs),
+    )
+
+    recommendations = recommend_policy_by_integrated_milp(
+        pair_level_panel=panel,
+        daily_demand=demand,
+        warehouse_distances=distances,
+        cost_config=cost_config,
+        milp_config=milp_config,
+        target_service_level=target_service_level,
+    )
+
+    baseline_summary = compute_baseline_summary(panel=panel, demand=demand)
     recommended_panel = panel.merge(recommendations, on=["warehouse_id", "sku_id"], how="left")
     recommended_policy = build_policy_frame_from_panel(
         recommended_panel,
@@ -201,9 +247,10 @@ def compute_deployed_recommendations(
         export_qty_col="recommended_export_qty_per_day",
         import_lead_time_col="source_lead_time_days",
     )
-    _, _, comparison = compare_policy_backtests(
+
+    _, comparison = compare_policy_to_baseline_summary(
         daily_demand=demand,
-        baseline_policy=baseline_policy,
+        baseline_summary=baseline_summary,
         recommended_policy=recommended_policy,
     )
     return apply_replay_acceptance_filter(
@@ -212,31 +259,27 @@ def compute_deployed_recommendations(
         comparison=comparison,
     )
 
-
-@st.cache_data
-def load_saved_deployed_recommendations() -> pd.DataFrame:
-    return pd.read_parquet(SAVED_DEPLOYED_RECS_PATH)
-
-
-@st.cache_data
-def load_saved_selected_policy_config() -> dict[str, float]:
-    return json.loads(SAVED_SELECTED_CONFIG_PATH.read_text())
-
 # --- VISUALIZATION HELPERS ---
 
 def plot_cost_breakdown(row: pd.Series) -> go.Figure:
     """Compares baseline vs recommended cost components."""
-    categories = ["Service", "Holding", "Perishability", "Redistribution"]
-    baseline = [row["baseline_service_cost"], row["baseline_holding_cost"], 
-                row["baseline_perishability_risk_cost"], row["baseline_redistribution_cost"]]
-    recommended = [row["recommended_service_cost"], row["recommended_holding_cost"], 
-                   row["recommended_perishability_risk_cost"], row["recommended_redistribution_cost"]]
+    categories = ["Service", "Holding", "Redistribution"]
+    baseline = [
+        _row_float(row, "baseline_service_cost", 0.0),
+        _row_float(row, "baseline_holding_cost", 0.0),
+        _row_float(row, "baseline_redistribution_cost", 0.0),
+    ]
+    recommended = [
+        _row_float(row, "recommended_service_cost", 0.0),
+        _row_float(row, "recommended_holding_cost", 0.0),
+        _row_float(row, "recommended_redistribution_cost", 0.0),
+    ]
 
     fig = go.Figure(data=[
         go.Bar(name="Baseline", x=categories, y=baseline, marker_color="#EF553B"),
         go.Bar(name="Recommended", x=categories, y=recommended, marker_color="#00CC96")
     ])
-    fig.update_layout(barmode="group", height=350, margin=dict(l=10, r=10, t=30, b=10), yaxis_title="Cost Proxy Points")
+    fig.update_layout(barmode="group", height=350, margin=dict(l=10, r=10, t=30, b=10), yaxis_title="Estimated Cost (€)")
     return fig
 
 def plot_inventory_replay(
@@ -288,18 +331,18 @@ def display_savings_dashboard(selected_row: pd.Series):
 
     c1, c2 = st.columns(2)
     c1.metric(
-        "Baseline Proxy",
-        f"{b_cost:,.0f}",
-        help="Synthetic cost-proxy score for the current policy. Lower is better. This is not literal accounting cost.",
+        "Baseline Estimated Cost (€)",
+        f"€{b_cost:,.0f}",
+        help="Model-estimated baseline cost from service, holding, and redistribution components.",
     )
     c2.metric(
-        "Deployed Proxy",
-        f"{r_cost:,.0f}",
+        "Deployed Estimated Cost (€)",
+        f"€{r_cost:,.0f}",
         delta=f"-{imp_pct:.1f}%",
         delta_color="normal",
-        help="Synthetic cost-proxy score for the deployed policy after replay validation. Lower is better.",
+        help="Model-estimated deployed cost after replay validation. Lower is better.",
     )
-    st.caption("These are cost-proxy points used to compare policies, not literal accounting euros.")
+    st.caption("Costs are shown in model-estimated euros based on the policy objective.")
 
     with st.expander("More detail"):
         f1, f2, f3 = st.columns(3)
@@ -408,206 +451,268 @@ def build_policy_frame(
 # --- APP EXECUTION ---
 
 try:
-    saved_artifacts_available = (
-        SAVED_DAILY_DEMAND_PATH.exists()
-        and SAVED_PAIR_PANEL_PATH.exists()
-        and SAVED_DEPLOYED_RECS_PATH.exists()
-    )
-    use_saved_artifacts = st.sidebar.checkbox(
-        "Use saved notebook artifacts (faster)",
-        value=saved_artifacts_available,
-        disabled=not saved_artifacts_available,
-        help="Loads precomputed outputs from outputs/tables instead of rebuilding the full network replay live.",
-    )
-    data = load_project_data(prefer_saved_artifacts=use_saved_artifacts)
+    selected_policy_config = load_saved_selected_policy_config()
+    data = load_project_data(prefer_saved_artifacts=True)
 except Exception as e:
     st.error(f"Data Load Error: {e}")
     st.stop()
 
 # --- SIDEBAR: OPERATOR CONTROLS ---
 st.sidebar.title("Operator Controls")
-
-# Pair selection first
-st.sidebar.subheader("Pair Selection")
-warehouses = selector_options(data["panel"])[0]
-skus = selector_options(data["panel"])[1]
-sel_wh = st.sidebar.selectbox("Warehouse", warehouses)
-sel_sku = st.sidebar.selectbox("SKU", skus)
-
-# Apply deferred tuning updates before widgets are instantiated.
-pending_tuning = st.session_state.pop("pending_tuning", None)
-if isinstance(pending_tuning, dict):
-    if "target_sl" in pending_tuning:
-        st.session_state["target_sl"] = float(pending_tuning["target_sl"])
-    if "stockout_p" in pending_tuning:
-        st.session_state["stockout_p"] = float(pending_tuning["stockout_p"])
-
-selected_policy_config = (
-    load_saved_selected_policy_config()
-    if SAVED_SELECTED_CONFIG_PATH.exists()
-    else {}
+run_mode = st.sidebar.radio(
+    "Execution Mode",
+    options=["Fast mode (precomputed)", "Advanced mode (live)"],
+    index=0,
 )
 
-if "target_sl" not in st.session_state:
-    st.session_state["target_sl"] = float(selected_policy_config.get("service_level", 0.98))
-if "stockout_p" not in st.session_state:
-    st.session_state["stockout_p"] = float(selected_policy_config.get("stockout_penalty_multiplier", 10.0))
-target_sl = float(st.session_state["target_sl"])
-stockout_p = float(st.session_state["stockout_p"])
-hold_rate = float(selected_policy_config.get("holding_rate_per_day", 0.002))
-perish_wt = float(selected_policy_config.get("perishability_base_weight", 30.0))
-fixed_transfer_cost = float(selected_policy_config.get("fixed_transfer_cost", 2.0))
-variable_cost_km = float(selected_policy_config.get("variable_cost_per_ton_km", 0.2))
-isolation_penalty = float(selected_policy_config.get("isolation_penalty_weight", 0.5))
-policy_engine = "Cost-proxy search (fast)"
-milp_horizon_days = 28
+default_target_sl = float(selected_policy_config.get("target_service_level", 0.98))
+default_stockout_p = float(selected_policy_config.get("stockout_penalty_multiplier", 10.0))
+default_hold_rate = float(selected_policy_config.get("holding_rate_per_day", 0.002))
+default_fixed_transfer_cost = float(selected_policy_config.get("fixed_transfer_cost", 2.0))
+default_variable_cost_km = float(selected_policy_config.get("variable_cost_per_ton_km", 0.2))
+default_minimum_transfer_qty = float(selected_policy_config.get("minimum_transfer_qty", 1.0))
+default_isolation_penalty = float(selected_policy_config.get("isolation_penalty_weight", 0.5))
+default_lead_time_normalizer_days = float(selected_policy_config.get("lead_time_normalizer_days", 3.0))
+default_distance_normalizer_km = float(selected_policy_config.get("distance_normalizer_km", 400.0))
+default_milp_horizon_days = int(selected_policy_config.get("milp_horizon_days", 28))
+default_milp_time_limit = float(selected_policy_config.get("milp_time_limit_seconds", 20.0))
+default_milp_gap = float(selected_policy_config.get("milp_relative_gap", 0.01))
+default_enforce_route_fixed_costs = bool(selected_policy_config.get("enforce_route_fixed_costs", True))
+
+target_sl = default_target_sl
+stockout_p = default_stockout_p
+hold_rate = default_hold_rate
+fixed_transfer_cost = default_fixed_transfer_cost
+variable_cost_km = default_variable_cost_km
+minimum_transfer_qty = default_minimum_transfer_qty
+isolation_penalty = default_isolation_penalty
+lead_time_normalizer_days = default_lead_time_normalizer_days
+distance_normalizer_km = default_distance_normalizer_km
+milp_horizon_days = default_milp_horizon_days
+milp_time_limit = default_milp_time_limit
+milp_gap = default_milp_gap
+enforce_route_fixed_costs = default_enforce_route_fixed_costs
+target_service_level_for_solver: float | None = default_target_sl
 
 st.sidebar.markdown("---")
-if use_saved_artifacts:
-    st.sidebar.subheader("Official Validated Settings")
-    st.sidebar.caption("Fast mode uses the fixed configuration selected in notebook 03.")
-    st.sidebar.metric(
-        "Target Service Level",
-        f"{target_sl:.3f}",
-        help="Required cycle service level used when generating candidate reorder-point policies.",
-    )
-    st.sidebar.metric(
-        "Stockout Penalty",
-        f"{stockout_p:.1f}",
-        help="Weight assigned to shortage risk inside the cost proxy. Higher values favor safer policies.",
-    )
-    st.sidebar.metric(
-        "Holding Rate",
-        f"{hold_rate:.4f}",
-        help="Daily holding-cost coefficient inside the cost proxy.",
-    )
-    st.sidebar.metric(
-        "Perishability Weight",
-        f"{perish_wt:.1f}",
-        help="Extra penalty for carrying risky excess stock on perishable items.",
-    )
-    st.sidebar.metric(
-        "Fixed Transfer Cost",
-        f"{fixed_transfer_cost:.1f}",
-        help="Base redistribution cost added when a transfer route is used.",
-    )
-    st.sidebar.metric(
-        "Variable Cost per Ton-Km",
-        f"{variable_cost_km:.2f}",
-        help="Distance-based redistribution coefficient used in the cost proxy.",
-    )
-    st.sidebar.metric(
-        "Isolation Penalty",
-        f"{isolation_penalty:.1f}",
-        help="Multiplier that increases service penalties for harder-to-replenish warehouses.",
-    )
-    st.sidebar.metric(
-        "Policy Engine",
-        policy_engine,
-        help="Saved-artifact mode always uses the precomputed notebook outputs.",
-    )
-else:
-    with st.sidebar.expander("Advanced Tuning", expanded=True):
-        st.caption("Use these sliders only for exploratory analysis. The official demo should use the validated settings in fast mode.")
-        policy_engine = st.selectbox(
-            "Policy Engine",
-            options=["Cost-proxy search (fast)", "Integrated MILP (exact, slower)"],
-            help="Integrated MILP jointly optimizes reorder points, safety stock, and redistribution flows but can be slower.",
+if run_mode == "Fast mode (precomputed)":
+    if not SAVED_DEPLOYED_RECS_PATH.exists():
+        st.error(
+            f"Fast mode requires precomputed file not found: {SAVED_DEPLOYED_RECS_PATH}"
         )
-        if policy_engine == "Integrated MILP (exact, slower)":
-            st.caption("Integrated MILP uses stockout penalties directly in the objective; service-level slider is advisory in this mode.")
-            milp_horizon_days = int(
-                st.slider(
-                    "MILP Horizon (days)",
-                    min_value=7,
-                    max_value=90,
-                    value=milp_horizon_days,
-                    step=7,
-                    help="Number of most recent historical days used by the integrated MILP optimization.",
-                )
-            )
-        target_sl = st.slider(
-            "Target Service Level",
-            min_value=0.90,
-            max_value=0.999,
-            step=0.005,
-            key="target_sl",
-            help="Required cycle service level used when generating candidate reorder-point policies.",
-        )
-        stockout_p = st.slider(
-            "Stockout Penalty",
-            min_value=1.0,
-            max_value=200.0,
-            step=5.0,
-            key="stockout_p",
-            help="Weight assigned to shortage risk inside the cost proxy. Higher values favor safer policies.",
-        )
-        hold_rate = st.slider(
-            "Holding Rate",
-            0.0005,
-            0.01,
-            hold_rate,
-            0.0005,
-            help="Daily holding-cost coefficient inside the cost proxy.",
-        )
-        if policy_engine == "Cost-proxy search (fast)":
-            perish_wt = st.slider(
-                "Perishability Weight",
-                5.0,
-                60.0,
-                perish_wt,
-                1.0,
-                help="Extra penalty for carrying risky excess stock on perishable items.",
-            )
-        fixed_transfer_cost = st.slider(
-            "Fixed Transfer Cost",
-            0.0,
-            10.0,
-            fixed_transfer_cost,
-            0.5,
-            help="Base redistribution cost added when a transfer route is used.",
-        )
-        variable_cost_km = st.slider(
-            "Variable Cost per Ton-Km",
-            0.0,
-            1.0,
-            variable_cost_km,
-            0.05,
-            help="Distance-based redistribution coefficient used in the cost proxy.",
-        )
-        isolation_penalty = st.slider(
-            "Isolation Penalty",
-            0.0,
-            2.0,
-            isolation_penalty,
-            0.1,
-            help="Multiplier that increases service penalties for harder-to-replenish warehouses.",
-        )
+        st.stop()
 
-# Execute Recs
-if use_saved_artifacts:
     deployed_recs = load_saved_deployed_recommendations()
+    st.sidebar.subheader("Precomputed Parameters")
+    st.sidebar.toggle("Policy engine: Integrated MILP", value=True, disabled=True)
+    st.sidebar.toggle(
+        f"Enforce service-level constraint: {'on' if target_service_level_for_solver is not None else 'off'}",
+        value=target_service_level_for_solver is not None,
+        disabled=True,
+    )
+    st.sidebar.toggle(f"Target service level: {target_sl:.3f}", value=True, disabled=True)
+    st.sidebar.toggle(f"Stockout penalty: {stockout_p:.1f}", value=True, disabled=True)
+    st.sidebar.toggle(f"Holding rate/day: {hold_rate:.4f}", value=True, disabled=True)
+    st.sidebar.toggle(f"Fixed transfer cost: {fixed_transfer_cost:.1f}", value=True, disabled=True)
+    st.sidebar.toggle(f"Variable cost per ton-km: {variable_cost_km:.2f}", value=True, disabled=True)
+    st.sidebar.toggle(f"Minimum transfer qty: {minimum_transfer_qty:.1f}", value=True, disabled=True)
+    st.sidebar.toggle(f"Isolation penalty: {isolation_penalty:.2f}", value=True, disabled=True)
+    st.sidebar.toggle(f"Lead-time normalizer days: {lead_time_normalizer_days:.1f}", value=True, disabled=True)
+    st.sidebar.toggle(f"Distance normalizer km: {distance_normalizer_km:.1f}", value=True, disabled=True)
+    st.sidebar.toggle(f"MILP horizon days: {milp_horizon_days}", value=True, disabled=True)
+    st.sidebar.toggle(f"MILP time limit (sec): {milp_time_limit:.1f}", value=True, disabled=True)
+    st.sidebar.toggle(f"MILP relative gap: {milp_gap:.3f}", value=True, disabled=True)
+    st.sidebar.toggle(
+        f"Enforce fixed route costs: {'on' if enforce_route_fixed_costs else 'off'}",
+        value=enforce_route_fixed_costs,
+        disabled=True,
+    )
 else:
-    recs = compute_recommendations(
-        panel=data["panel"],
-        demand=data["demand"],
-        distances=data["distances"],
-        target_service_level=target_sl,
-        stockout_penalty=stockout_p,
-        holding_rate=hold_rate,
-        perishability_weight=perish_wt,
-        fixed_transfer_cost=fixed_transfer_cost,
-        variable_cost_per_ton_km=variable_cost_km,
-        isolation_penalty_weight=isolation_penalty,
-        policy_engine=policy_engine,
-        milp_horizon_days=milp_horizon_days,
+    st.sidebar.subheader("Advanced Parameters")
+    enforce_service_constraint = st.sidebar.toggle(
+        "Enforce service-level constraint",
+        value=True,
+        key="adv_enforce_service_constraint",
+        help="When enabled, the MILP enforces fill-rate target with a strict constraint (with internal relaxed fallback).",
     )
-    deployed_recs = compute_deployed_recommendations(
-        panel=data["panel"],
-        demand=data["demand"],
-        recommendations=recs,
+    target_sl = st.sidebar.slider(
+        "Target service level",
+        min_value=0.90,
+        max_value=0.999,
+        step=0.005,
+        value=default_target_sl,
+        key="adv_target_service_level",
+        disabled=not enforce_service_constraint,
     )
-full_panel = data["panel"].merge(deployed_recs, on=["warehouse_id", "sku_id"], how="left")
+    stockout_p = st.sidebar.slider(
+        "Stockout penalty",
+        min_value=1.0,
+        max_value=200.0,
+        step=1.0,
+        value=default_stockout_p,
+        key="adv_stockout_penalty",
+    )
+    hold_rate = st.sidebar.slider(
+        "Holding rate/day",
+        min_value=0.0005,
+        max_value=0.02,
+        step=0.0005,
+        value=default_hold_rate,
+        key="adv_holding_rate",
+    )
+    fixed_transfer_cost = st.sidebar.slider(
+        "Fixed transfer cost",
+        min_value=0.0,
+        max_value=20.0,
+        step=0.5,
+        value=default_fixed_transfer_cost,
+        key="adv_fixed_transfer_cost",
+    )
+    variable_cost_km = st.sidebar.slider(
+        "Variable cost per ton-km",
+        min_value=0.0,
+        max_value=2.0,
+        step=0.05,
+        value=default_variable_cost_km,
+        key="adv_variable_cost_km",
+    )
+    minimum_transfer_qty = st.sidebar.slider(
+        "Minimum transfer qty",
+        min_value=0.1,
+        max_value=20.0,
+        step=0.1,
+        value=default_minimum_transfer_qty,
+        key="adv_minimum_transfer_qty",
+    )
+    isolation_penalty = st.sidebar.slider(
+        "Isolation penalty",
+        min_value=0.0,
+        max_value=3.0,
+        step=0.1,
+        value=default_isolation_penalty,
+        key="adv_isolation_penalty",
+    )
+    lead_time_normalizer_days = st.sidebar.slider(
+        "Lead-time normalizer days",
+        min_value=0.5,
+        max_value=21.0,
+        step=0.5,
+        value=default_lead_time_normalizer_days,
+        key="adv_lead_time_normalizer_days",
+    )
+    distance_normalizer_km = st.sidebar.slider(
+        "Distance normalizer km",
+        min_value=10.0,
+        max_value=3000.0,
+        step=10.0,
+        value=default_distance_normalizer_km,
+        key="adv_distance_normalizer_km",
+    )
+    milp_horizon_days = st.sidebar.slider(
+        "MILP horizon days",
+        min_value=7,
+        max_value=120,
+        step=1,
+        value=default_milp_horizon_days,
+        key="adv_milp_horizon_days",
+    )
+    milp_time_limit = st.sidebar.slider(
+        "MILP time limit (sec)",
+        min_value=5.0,
+        max_value=120.0,
+        step=1.0,
+        value=default_milp_time_limit,
+        key="adv_milp_time_limit",
+    )
+    milp_gap = st.sidebar.slider(
+        "MILP relative gap",
+        min_value=0.0,
+        max_value=0.2,
+        step=0.005,
+        value=default_milp_gap,
+        key="adv_milp_gap",
+    )
+    enforce_route_fixed_costs = st.sidebar.toggle(
+        "Enforce fixed route costs",
+        value=default_enforce_route_fixed_costs,
+        key="adv_enforce_route_fixed_costs",
+    )
+
+    target_service_level_for_solver = target_sl if enforce_service_constraint else None
+    run_advanced = st.sidebar.button(
+        "Run Advanced Optimization",
+        type="primary",
+        use_container_width=True,
+    )
+
+    signature = (
+        target_service_level_for_solver,
+        round(float(stockout_p), 6),
+        round(float(hold_rate), 8),
+        round(float(fixed_transfer_cost), 6),
+        round(float(variable_cost_km), 6),
+        round(float(minimum_transfer_qty), 6),
+        round(float(isolation_penalty), 6),
+        round(float(lead_time_normalizer_days), 6),
+        round(float(distance_normalizer_km), 6),
+        int(milp_horizon_days),
+        round(float(milp_time_limit), 6),
+        round(float(milp_gap), 6),
+        bool(enforce_route_fixed_costs),
+    )
+    has_cached_advanced = "advanced_deployed_recs" in st.session_state
+    cached_signature = st.session_state.get("advanced_signature")
+    signature_changed = cached_signature != signature
+    precomputed_available = SAVED_DEPLOYED_RECS_PATH.exists()
+
+    if run_advanced or (not has_cached_advanced and not precomputed_available):
+        with st.spinner("Running integrated MILP + replay validation..."):
+            deployed_recs = compute_advanced_deployed_recommendations(
+                panel=data["panel"],
+                demand=data["demand"],
+                distances=data["distances"],
+                target_service_level=target_service_level_for_solver,
+                stockout_penalty=stockout_p,
+                holding_rate=hold_rate,
+                fixed_transfer_cost=fixed_transfer_cost,
+                variable_cost_per_ton_km=variable_cost_km,
+                minimum_transfer_qty=minimum_transfer_qty,
+                isolation_penalty_weight=isolation_penalty,
+                lead_time_normalizer_days=lead_time_normalizer_days,
+                distance_normalizer_km=distance_normalizer_km,
+                milp_horizon_days=milp_horizon_days,
+                milp_time_limit_seconds=milp_time_limit,
+                milp_relative_gap=milp_gap,
+                enforce_route_fixed_costs=enforce_route_fixed_costs,
+            )
+        st.session_state["advanced_deployed_recs"] = deployed_recs
+        st.session_state["advanced_signature"] = signature
+    elif has_cached_advanced:
+        deployed_recs = st.session_state["advanced_deployed_recs"]
+        if signature_changed:
+            st.sidebar.warning("Parameters changed. Click 'Run Advanced Optimization' to recompute.")
+    else:
+        deployed_recs = load_saved_deployed_recommendations()
+        st.sidebar.info("Showing fast precomputed results. Click 'Run Advanced Optimization' to apply current sliders.")
+
+full_panel = data["panel"].merge(
+    deployed_recs,
+    on=["warehouse_id", "sku_id"],
+    how="inner",
+    suffixes=("", "_rec"),
+)
+if full_panel.empty:
+    st.error("No recommendation pairs found after merging selected mode output with policy inputs.")
+    st.stop()
+
+st.sidebar.markdown("---")
+st.sidebar.subheader("Pair Selection")
+warehouses, _ = selector_options(full_panel)
+sel_wh = st.sidebar.selectbox("Warehouse", warehouses)
+sku_options = sorted(
+    full_panel.loc[full_panel["warehouse_id"] == sel_wh, "sku_id"].dropna().unique().tolist()
+)
+sel_sku = st.sidebar.selectbox("SKU", sku_options)
 
 selected_row = full_panel.loc[(full_panel["warehouse_id"] == sel_wh) & (full_panel["sku_id"] == sel_sku)].iloc[0]
 
@@ -730,24 +835,15 @@ m_col[3].metric(
 too_lean = keep_baseline_policy
 
 if too_lean:
-    suggested_stockout_penalty = min(stockout_p * 1.5, 200.0)
-    suggested_stockout_penalty = round(suggested_stockout_penalty / 5.0) * 5.0
-    suggested_target_sl = min(target_sl + 0.01, 0.999)
-    suggested_target_sl = round(suggested_target_sl / 0.005) * 0.005
     st.error(
         "Recommended policy appears too lean for this pair: service degraded versus baseline."
     )
-    st.caption(
-        "Suggested tuning: "
-        f"increase Stockout Penalty from {stockout_p:.1f} to about {suggested_stockout_penalty:.1f}, "
-        f"and increase Target Service Level from {target_sl:.3f} to about {suggested_target_sl:.3f}."
-    )
-    if st.button("Apply Suggested Tuning", key="apply_suggested_tuning"):
-        st.session_state["pending_tuning"] = {
-            "stockout_p": float(max(1.0, min(200.0, suggested_stockout_penalty))),
-            "target_sl": float(max(0.90, min(0.999, suggested_target_sl))),
-        }
-        st.rerun()
+    if run_mode == "Advanced mode (live)":
+        st.caption("Tune advanced sliders and rerun optimization to improve service for this pair.")
+    else:
+        st.caption(
+            "Fast mode is precomputed. Switch to Advanced mode to tune parameters and recompute."
+        )
 elif (delta_fill_rate >= 0 and delta_stockout_days <= 0 and delta_unmet_qty <= 0 and delta_avg_stock < 0):
     st.success(
         "Recommended policy is efficient for this pair: service is maintained/improved with lower average stock."
