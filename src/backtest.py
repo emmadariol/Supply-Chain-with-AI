@@ -101,6 +101,7 @@ def _simulate_inventory_sku_network(sku_df: pd.DataFrame) -> list[dict[str, obje
     sku_df = sku_df.sort_values(["warehouse_id", "day_index"]).copy()
     sku_id = sku_df["sku_id"].iloc[0]
     warehouse_ids = list(dict.fromkeys(sku_df["warehouse_id"].tolist()))
+    single_warehouse_mode = len(warehouse_ids) == 1
     day_index_values = sorted(sku_df["day_index"].unique())
 
     row_lookup: dict[object, dict[object, pd.Series]] = {}
@@ -192,7 +193,25 @@ def _simulate_inventory_sku_network(sku_df: pd.DataFrame) -> list[dict[str, obje
             day_metrics[wh_id]["actual_sales"] = actual_sales
             day_metrics[wh_id]["unmet"] = unmet
 
-            # Compute replenishment request after demand.
+            # Preserve the historical single-warehouse replay semantics for
+            # local outbound flows. Multi-warehouse SKUs use the conserved
+            # network transfer allocator below instead.
+            if single_warehouse_mode:
+                if row is not None and pd.notna(_row_value_with_suffixes(row, "recommended_export_qty_per_day", pd.NA)):
+                    shipped_to_network_qty = _round_nonnegative_units(
+                        _row_value_with_suffixes(row, "recommended_export_qty_per_day", pd.NA)
+                    )
+                elif row is not None:
+                    shipped_to_network_qty = _round_nonnegative_units(
+                        _row_value_with_suffixes(row, "shipped_to_network_qty", pd.NA)
+                    )
+                else:
+                    shipped_to_network_qty = 0
+                shipped_to_network_qty = min(shipped_to_network_qty, _round_nonnegative_units(inventory_by_wh[wh_id]))
+                inventory_by_wh[wh_id] = max(inventory_by_wh[wh_id] - shipped_to_network_qty, 0.0)
+                day_metrics[wh_id]["shipped_to_network_qty"] = float(shipped_to_network_qty)
+
+            # Compute replenishment request after demand and outbound flows.
             has_pending_local = bool(pending_supplier_shipments[wh_id]) or bool(pending_policy_imports[wh_id])
             order_qty = 0
             policy_import_request_qty = 0
@@ -200,13 +219,16 @@ def _simulate_inventory_sku_network(sku_df: pd.DataFrame) -> list[dict[str, obje
                 order_qty = _round_nonnegative_units(max(cfg["ss"] - inventory_by_wh[wh_id], 0.0))
                 import_cap = int(cfg["recommended_import_cap"])
                 if order_qty > 0 and import_cap > 0:
-                    policy_import_request_qty = min(order_qty, import_cap)
-                    supplier_fallback_qty = max(order_qty - policy_import_request_qty, 0)
-                    if supplier_fallback_qty > 0:
-                        arrival_day = day + int(cfg["lead_time_days"])
-                        pending_supplier_shipments[wh_id][arrival_day] = (
-                            pending_supplier_shipments[wh_id].get(arrival_day, 0.0) + float(supplier_fallback_qty)
-                        )
+                    if single_warehouse_mode:
+                        policy_import_request_qty = order_qty
+                    else:
+                        policy_import_request_qty = min(order_qty, import_cap)
+                        supplier_fallback_qty = max(order_qty - policy_import_request_qty, 0)
+                        if supplier_fallback_qty > 0:
+                            arrival_day = day + int(cfg["lead_time_days"])
+                            pending_supplier_shipments[wh_id][arrival_day] = (
+                                pending_supplier_shipments[wh_id].get(arrival_day, 0.0) + float(supplier_fallback_qty)
+                            )
                 elif order_qty > 0:
                     arrival_day = day + int(cfg["lead_time_days"])
                     pending_supplier_shipments[wh_id][arrival_day] = (
@@ -216,7 +238,35 @@ def _simulate_inventory_sku_network(sku_df: pd.DataFrame) -> list[dict[str, obje
             day_metrics[wh_id]["order_qty"] = float(order_qty)
             day_metrics[wh_id]["policy_import_request_qty"] = float(policy_import_request_qty)
 
+            if single_warehouse_mode and policy_import_request_qty > 0:
+                arrival_day = day + int(cfg["policy_import_lead_time_days"])
+                pending_policy_imports[wh_id][arrival_day] = (
+                    pending_policy_imports[wh_id].get(arrival_day, 0.0) + float(policy_import_request_qty)
+                )
+                day_metrics[wh_id]["policy_import_qty"] = float(policy_import_request_qty)
+
         # 2) Allocate network imports with source-constrained dispatch.
+        if single_warehouse_mode:
+            for wh_id in warehouse_ids:
+                demand = day_metrics[wh_id]["demand"]
+                results.append(
+                    {
+                        "day_index": day,
+                        "warehouse_id": wh_id,
+                        "sku_id": sku_id,
+                        "sim_stock_qty": max(float(inventory_by_wh[wh_id]), 0.0),
+                        "sim_unmet_qty": float(day_metrics[wh_id]["unmet"]),
+                        "sim_stockout_flag": 1 if inventory_by_wh[wh_id] <= 0 and demand > 0 else 0,
+                        "sim_production_qty": float(day_metrics[wh_id]["production_qty"]),
+                        "sim_shipped_to_network_qty": float(day_metrics[wh_id]["shipped_to_network_qty"]),
+                        "sim_policy_import_qty": float(day_metrics[wh_id]["policy_import_qty"]),
+                        "sim_policy_import_arrivals_qty": float(day_metrics[wh_id]["policy_import_arrivals_qty"]),
+                        "sim_inbound_arrivals_qty": float(day_metrics[wh_id]["inbound_arrivals_qty"]),
+                        "sim_order_qty": float(day_metrics[wh_id]["order_qty"]),
+                    }
+                )
+            continue
+
         export_capacity_remaining = {
             wh: float(config_by_wh[wh]["recommended_export_cap"])
             for wh in warehouse_ids
