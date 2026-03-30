@@ -901,30 +901,74 @@ with sim_c2:
 
 st.divider()
 
-# SECTION 4: MONTE CARLO RISK
-st.subheader("4. Short-Horizon Stress Test")
-st.caption("This is an approximate randomized check of short-term stockout risk, not the main evaluation metric.")
+# SECTION 4: MONTE CARLO RISK & SCENARIO ANALYSIS
+st.subheader("4. Quantifying Uncertainty: Stress Test & Confidence Intervals")
+st.caption("Monte Carlo simulation over 1000 paths to quantify stockout risk and visualize inventory confidence intervals.")
 
-mc_days = st.slider("Forecast Horizon (Days)", 7, 30, 14)
-if st.button("Run Risk Assessment"):
+mc_c1, mc_c2 = st.columns([1, 3])
+
+with mc_c1:
+    mc_days = st.slider("Forecast Horizon (Days)", 7, 30, 14)
+    # Scenario analysis slider: -30% to +50% demand shock
+    demand_shock = st.slider("Demand Shock Scenario (%)", -30, 50, 0, step=5, help="Simulate a sudden increase/decrease in average demand.") / 100.0
+    
+    run_mc = st.button("Run Risk Assessment", type="primary", use_container_width=True)
+
+if run_mc:
+    # Shock the demand parameters for scenario analysis
+    base_demand = _row_float(active_row, "avg_demand_qty", 0.0)
+    scenario_demand = base_demand * (1.0 + demand_shock)
+    scenario_std = _row_float(active_row, "demand_std_qty", 0.0) * (1.0 + demand_shock)
+
     prob, paths = run_monte_carlo_simulation(
-        _row_float(active_row, "avg_demand_qty", 0.0),
-        _row_float(active_row, "demand_std_qty", 0.0),
+        scenario_demand,
+        scenario_std,
         _row_float(active_row, "recommended_reorder_point_units", 0.0),
         _row_float(active_row, "recommended_safety_stock_units", 0.0),
         _row_float(active_row, "inbound_lead_time_days_median", 1.0),
         mc_days,
     )
     
-    mc_1, mc_2 = st.columns([1, 2])
-    with mc_1:
-        st.metric("Probability of Stockout", f"{prob:.2%}")
+    with mc_c1:
+        st.metric("Probability of Stockout", f"{prob:.2%}", delta=f"Demand Shock: {demand_shock*100:+.0f}%", delta_color="off")
         if prob > 0.05:
             st.warning("High risk detected. Consider increasing Safety Stock.")
         else:
             st.success("Risk within acceptable bounds.")
-    with mc_2:
-        fig_mc = ff.create_distplot([paths], ["Final Inventory Levels"], show_hist=True, show_rug=False)
-        fig_mc.add_vline(x=0, line_dash="dash", line_color="red", annotation_text="Stockout Line")
-        fig_mc.update_layout(height=350, margin=dict(l=10, r=10, t=30, b=10))
+            
+    with mc_c2:
+        # Confidence Intervals (10th, 50th, 90th percentile)
+        paths_array = np.array(paths)
+        p10 = np.percentile(paths_array, 10, axis=0)
+        p50 = np.percentile(paths_array, 50, axis=0) # Median
+        p90 = np.percentile(paths_array, 90, axis=0)
+        days_x = list(range(1, mc_days + 1))
+
+        fig_mc = go.Figure()
+        
+
+        # Upper bound P90 
+        fig_mc.add_trace(go.Scatter(
+            x=days_x, y=p90, mode='lines', line=dict(width=0), showlegend=False, hoverinfo='skip'
+        ))
+        # Lower bound P10 with fill to P90
+        fig_mc.add_trace(go.Scatter(
+            x=days_x, y=p10, mode='lines', line=dict(width=0),
+            fill='tonexty', fillcolor='rgba(0, 204, 150, 0.2)', 
+            name='80% Confidence Interval (P10-P90)'
+        ))
+        # Median trajectory P50
+        fig_mc.add_trace(go.Scatter(
+            x=days_x, y=p50, mode='lines', line=dict(color='#00CC96', width=3), 
+            name='Median Projected Inventory'
+        ))
+
+        fig_mc.add_hline(y=0, line_dash="dash", line_color="#D62728", annotation_text="Stockout Line")
+        fig_mc.update_layout(
+            height=350, margin=dict(l=10, r=10, t=30, b=10),
+            xaxis_title="Days into Future",
+            yaxis_title="Simulated Inventory Level",
+            hovermode="x unified",
+            legend=dict(orientation="h", y=1.15)
+        )
         st.plotly_chart(fig_mc, width="stretch")
