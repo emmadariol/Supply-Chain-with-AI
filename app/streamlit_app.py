@@ -30,7 +30,12 @@ from src.backtest import (
 )
 from src.data_loading import load_parquet_dataset
 from src.demo_helpers import plot_policy_comparison, selector_options
-from src.policy_adaptive import PolicySearchConfig, recommend_policy_by_cost_proxy
+from src.policy_adaptive import (
+    IntegratedMILPConfig,
+    PolicySearchConfig,
+    recommend_policy_by_cost_proxy,
+    recommend_policy_by_integrated_milp,
+)
 from src.preprocessing import build_pair_level_panel, clean_daily_demand, normalize_policy_config
 
 # --- PAGE CONFIG ---
@@ -138,6 +143,7 @@ def load_project_data(prefer_saved_artifacts: bool = True):
 @st.cache_data
 def compute_recommendations(
     panel: pd.DataFrame,
+    demand: pd.DataFrame,
     distances: pd.DataFrame,
     target_service_level: float,
     stockout_penalty: float,
@@ -146,18 +152,30 @@ def compute_recommendations(
     fixed_transfer_cost: float,
     variable_cost_per_ton_km: float,
     isolation_penalty_weight: float,
+    policy_engine: str,
+    milp_horizon_days: int,
 ) -> pd.DataFrame:
+    cost_config = CostProxyConfig(
+        stockout_penalty_multiplier=stockout_penalty,
+        holding_rate_per_day=holding_rate,
+        perishability_base_weight=perishability_weight,
+        fixed_transfer_cost=fixed_transfer_cost,
+        variable_cost_per_ton_km=variable_cost_per_ton_km,
+        isolation_penalty_weight=isolation_penalty_weight,
+    )
+    if policy_engine == "Integrated MILP (exact, slower)":
+        return recommend_policy_by_integrated_milp(
+            pair_level_panel=panel,
+            daily_demand=demand,
+            warehouse_distances=distances,
+            cost_config=cost_config,
+            milp_config=IntegratedMILPConfig(horizon_days=int(milp_horizon_days)),
+            target_service_level=None,
+        )
     return recommend_policy_by_cost_proxy(
         panel,
         PolicySearchConfig(service_levels=(target_service_level,)),
-        CostProxyConfig(
-            stockout_penalty_multiplier=stockout_penalty,
-            holding_rate_per_day=holding_rate,
-            perishability_base_weight=perishability_weight,
-            fixed_transfer_cost=fixed_transfer_cost,
-            variable_cost_per_ton_km=variable_cost_per_ton_km,
-            isolation_penalty_weight=isolation_penalty_weight,
-        ),
+        cost_config,
         distances,
     )
 
@@ -441,6 +459,8 @@ perish_wt = float(selected_policy_config.get("perishability_base_weight", 30.0))
 fixed_transfer_cost = float(selected_policy_config.get("fixed_transfer_cost", 2.0))
 variable_cost_km = float(selected_policy_config.get("variable_cost_per_ton_km", 0.2))
 isolation_penalty = float(selected_policy_config.get("isolation_penalty_weight", 0.5))
+policy_engine = "Cost-proxy search (fast)"
+milp_horizon_days = 28
 
 st.sidebar.markdown("---")
 if use_saved_artifacts:
@@ -481,9 +501,31 @@ if use_saved_artifacts:
         f"{isolation_penalty:.1f}",
         help="Multiplier that increases service penalties for harder-to-replenish warehouses.",
     )
+    st.sidebar.metric(
+        "Policy Engine",
+        policy_engine,
+        help="Saved-artifact mode always uses the precomputed notebook outputs.",
+    )
 else:
     with st.sidebar.expander("Advanced Tuning", expanded=True):
         st.caption("Use these sliders only for exploratory analysis. The official demo should use the validated settings in fast mode.")
+        policy_engine = st.selectbox(
+            "Policy Engine",
+            options=["Cost-proxy search (fast)", "Integrated MILP (exact, slower)"],
+            help="Integrated MILP jointly optimizes reorder points, safety stock, and redistribution flows but can be slower.",
+        )
+        if policy_engine == "Integrated MILP (exact, slower)":
+            st.caption("Integrated MILP uses stockout penalties directly in the objective; service-level slider is advisory in this mode.")
+            milp_horizon_days = int(
+                st.slider(
+                    "MILP Horizon (days)",
+                    min_value=7,
+                    max_value=90,
+                    value=milp_horizon_days,
+                    step=7,
+                    help="Number of most recent historical days used by the integrated MILP optimization.",
+                )
+            )
         target_sl = st.slider(
             "Target Service Level",
             min_value=0.90,
@@ -508,14 +550,15 @@ else:
             0.0005,
             help="Daily holding-cost coefficient inside the cost proxy.",
         )
-        perish_wt = st.slider(
-            "Perishability Weight",
-            5.0,
-            60.0,
-            perish_wt,
-            1.0,
-            help="Extra penalty for carrying risky excess stock on perishable items.",
-        )
+        if policy_engine == "Cost-proxy search (fast)":
+            perish_wt = st.slider(
+                "Perishability Weight",
+                5.0,
+                60.0,
+                perish_wt,
+                1.0,
+                help="Extra penalty for carrying risky excess stock on perishable items.",
+            )
         fixed_transfer_cost = st.slider(
             "Fixed Transfer Cost",
             0.0,
@@ -547,6 +590,7 @@ if use_saved_artifacts:
 else:
     recs = compute_recommendations(
         panel=data["panel"],
+        demand=data["demand"],
         distances=data["distances"],
         target_service_level=target_sl,
         stockout_penalty=stockout_p,
@@ -555,6 +599,8 @@ else:
         fixed_transfer_cost=fixed_transfer_cost,
         variable_cost_per_ton_km=variable_cost_km,
         isolation_penalty_weight=isolation_penalty,
+        policy_engine=policy_engine,
+        milp_horizon_days=milp_horizon_days,
     )
     deployed_recs = compute_deployed_recommendations(
         panel=data["panel"],

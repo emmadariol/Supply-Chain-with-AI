@@ -11,9 +11,11 @@ from src.backtest import (
     simulate_inventory_path,
 )
 from src.policy_adaptive import (
+    IntegratedMILPConfig,
     PolicySearchConfig,
     _ensure_posture_consistency,
     recommend_production_posture,
+    recommend_policy_by_integrated_milp,
     recommend_policy_by_cost_proxy,
 )
 
@@ -473,6 +475,116 @@ def test_recommend_policy_by_cost_proxy_uses_route_cost_for_primary_import_sourc
 
     dest_row = recommendations.loc[recommendations["warehouse_id"] == "W01"].iloc[0]
     assert dest_row["recommended_import_source_warehouse"] == "W03"
+
+
+def test_recommend_policy_by_integrated_milp_returns_joint_inventory_and_flow_decisions() -> None:
+    pytest.importorskip("ortools")
+
+    pair_panel = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "avg_demand_qty": 8.0,
+                "demand_std_qty": 0.0,
+                "avg_stock_qty": 0.0,
+                "avg_production_qty": 0.0,
+                "production_rate_per_day": 0.0,
+                "stockout_rate": 1.0,
+                "total_shipped_to_network_qty": 0.0,
+                "total_production_qty": 0.0,
+                "active_days": 3,
+                "inbound_lead_time_days_median": 1.0,
+                "inbound_distance_km_median": 40.0,
+                "unit_cost_eur": 10.0,
+                "unit_weight_kg": 1.0,
+                "perishable": False,
+                "shelf_life_days": pd.NA,
+                "initial_stock_units": 0.0,
+                "reorder_point_units": 2.0,
+                "safety_stock_units": 4.0,
+            },
+            {
+                "warehouse_id": "W02",
+                "sku_id": "A001",
+                "avg_demand_qty": 1.0,
+                "demand_std_qty": 0.0,
+                "avg_stock_qty": 20.0,
+                "avg_production_qty": 10.0,
+                "production_rate_per_day": 12.0,
+                "stockout_rate": 0.0,
+                "total_shipped_to_network_qty": 0.0,
+                "total_production_qty": 36.0,
+                "active_days": 3,
+                "inbound_lead_time_days_median": 1.0,
+                "inbound_distance_km_median": 40.0,
+                "unit_cost_eur": 10.0,
+                "unit_weight_kg": 1.0,
+                "perishable": False,
+                "shelf_life_days": pd.NA,
+                "initial_stock_units": 20.0,
+                "reorder_point_units": 2.0,
+                "safety_stock_units": 4.0,
+            },
+        ]
+    )
+    daily_demand = pd.DataFrame(
+        [
+            {"warehouse_id": "W01", "sku_id": "A001", "day_index": 1, "demand_qty": 8.0},
+            {"warehouse_id": "W01", "sku_id": "A001", "day_index": 2, "demand_qty": 8.0},
+            {"warehouse_id": "W01", "sku_id": "A001", "day_index": 3, "demand_qty": 8.0},
+            {"warehouse_id": "W02", "sku_id": "A001", "day_index": 1, "demand_qty": 1.0},
+            {"warehouse_id": "W02", "sku_id": "A001", "day_index": 2, "demand_qty": 1.0},
+            {"warehouse_id": "W02", "sku_id": "A001", "day_index": 3, "demand_qty": 1.0},
+        ]
+    )
+    warehouse_distances = pd.DataFrame(
+        [
+            {
+                "from_warehouse_id": "W02",
+                "to_warehouse_id": "W01",
+                "distance_km": 40.0,
+                "lead_time_days": 1.0,
+            },
+            {
+                "from_warehouse_id": "W01",
+                "to_warehouse_id": "W02",
+                "distance_km": 40.0,
+                "lead_time_days": 1.0,
+            },
+        ]
+    )
+
+    recommendations = recommend_policy_by_integrated_milp(
+        pair_level_panel=pair_panel,
+        daily_demand=daily_demand,
+        warehouse_distances=warehouse_distances,
+        cost_config=CostProxyConfig(
+            stockout_penalty_multiplier=100.0,
+            holding_rate_per_day=0.001,
+            fixed_transfer_cost=0.5,
+            variable_cost_per_ton_km=0.05,
+        ),
+        milp_config=IntegratedMILPConfig(horizon_days=3, time_limit_seconds=10.0),
+        target_service_level=None,
+    )
+
+    assert len(recommendations) == 2
+    assert {
+        "recommended_reorder_point_units",
+        "recommended_safety_stock_units",
+        "recommended_import_qty_per_day",
+        "solver_used",
+        "fallback_reason",
+    }.issubset(
+        recommendations.columns
+    )
+    assert set(recommendations["solver_used"].astype(str).unique()) == {"integrated_milp"}
+
+    w1 = recommendations.loc[recommendations["warehouse_id"] == "W01"].iloc[0]
+    assert w1["recommended_safety_stock_units"] >= w1["recommended_reorder_point_units"]
+    assert w1["recommended_import_qty_per_day"] > 0.0
+    assert w1["recommended_import_source_warehouse"] == "W02"
 
 
 def test_simulate_inventory_path_applies_policy_imports_after_lead_time() -> None:

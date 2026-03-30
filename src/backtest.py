@@ -27,8 +27,15 @@ def _to_daily_increments(series: pd.Series) -> pd.Series:
 
 def _round_nonnegative_units(value: float | int | None) -> int:
     """Round operational flows to whole non-negative units for replay."""
-    numeric_value = pd.to_numeric(pd.Series([value]), errors="coerce").fillna(0.0).iloc[0]
-    return int(max(round(float(numeric_value)), 0))
+    try:
+        if value is None or pd.isna(value):
+            return 0
+        numeric_value = float(value)
+    except (TypeError, ValueError):
+        return 0
+    if numeric_value != numeric_value:  # NaN-safe check without extra pandas allocation
+        return 0
+    return int(max(round(numeric_value), 0))
 
 def simulate_and_score_policies(
     pair_level_panel: pd.DataFrame, 
@@ -85,19 +92,15 @@ def simulate_inventory_path(daily_demand: pd.DataFrame, policy: pd.DataFrame) ->
         else:
             current_inventory = float(group["initial_stock_units"].iloc[0])
         lead_time = int(group["lead_time_days"].iloc[0]) if "lead_time_days" in group.columns else 2
-        pending_shipments = []
-        pending_policy_imports = []
+        pending_shipments: dict[int | float, float] = {}
+        pending_policy_imports: dict[int | float, float] = {}
 
         for _, row in group.iterrows():
             day = row["day_index"]
             # Handle arrivals
-            arrivals = [s for s in pending_shipments if s[0] == day]
-            import_arrivals = [s for s in pending_policy_imports if s[0] == day]
-            inbound_arrivals_qty = sum(q for _, q in arrivals)
-            policy_import_arrivals_qty = sum(q for _, q in import_arrivals)
+            inbound_arrivals_qty = float(pending_shipments.pop(day, 0.0))
+            policy_import_arrivals_qty = float(pending_policy_imports.pop(day, 0.0))
             current_inventory += inbound_arrivals_qty + policy_import_arrivals_qty
-            pending_shipments = [s for s in pending_shipments if s[0] > day]
-            pending_policy_imports = [s for s in pending_policy_imports if s[0] > day]
 
             # Use policy-level production when provided; otherwise fall back to history.
             production_qty = (
@@ -142,9 +145,13 @@ def simulate_inventory_path(daily_demand: pd.DataFrame, policy: pd.DataFrame) ->
                 if order_qty > 0:
                     if configured_import_support > 0:
                         policy_import_qty = order_qty
-                        pending_policy_imports.append((day + max(policy_import_lead_time, 1), policy_import_qty))
+                        arrival_day = day + max(policy_import_lead_time, 1)
+                        pending_policy_imports[arrival_day] = (
+                            pending_policy_imports.get(arrival_day, 0.0) + policy_import_qty
+                        )
                     else:
-                        pending_shipments.append((day + lead_time, order_qty))
+                        arrival_day = day + lead_time
+                        pending_shipments[arrival_day] = pending_shipments.get(arrival_day, 0.0) + order_qty
 
             results.append({
                 "day_index": day, "warehouse_id": wh_id, "sku_id": sku_id,
