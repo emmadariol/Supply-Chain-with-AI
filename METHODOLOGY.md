@@ -258,6 +258,8 @@ The current implementation makes a few deliberate trade-offs between modeling de
 - the policy is built to stay interpretable, so the model focuses on the core inventory decisions instead of trying to capture every operational detail at once
 - the optimization parameters themselves create a business trade-off: increasing the service penalty or target service level pushes the model toward more protective inventory, while increasing holding or replenishment cost pushes it toward leaner stock and fewer movements
 - replay is used as a strong guardrail, which improves robustness but can reject aggressive recommendations that look attractive in the optimizer alone
+
+Scalability was treated as a design concern, not an afterthought. The workflow separates expensive artifact generation from lightweight demo consumption, supports sample-network execution for iteration, reuses saved preprocessing outputs when possible, and parallelizes replay and optimization across independent SKU groups. This does not make the system infinitely scalable, but it shows that the implementation was structured with larger workloads in mind.
 - the optimization horizon is recent rather than fully historical, which keeps runs practical but means the model emphasizes current behavior over long-term structure
 - some business dimensions remain outside the core formulation, so the system is stronger as a decision-support tool than as a fully exhaustive digital twin
 
