@@ -2,17 +2,12 @@ from __future__ import annotations
 
 import json
 import random
-import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
-
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.append(str(PROJECT_ROOT))
 
 # --- PROJECT IMPORTS ---
 from src.metrics import run_inventory_monte_carlo
@@ -30,6 +25,7 @@ np.random.seed(42)
 
 
 # --- SYSTEM PATH SETUP ---
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_TABLE_DIR = PROJECT_ROOT / "outputs" / "tables"
 OUTPUT_OPTIMIZATION_DIR = PROJECT_ROOT / "outputs" / "optimization"
 SAVED_DAILY_DEMAND_PATH = OUTPUT_TABLE_DIR / "daily_demand_clean.parquet"

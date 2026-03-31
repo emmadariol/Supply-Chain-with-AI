@@ -206,7 +206,6 @@ def build_warehouse_summary_artifacts(
     if pair_costs.empty:
         return pd.DataFrame(), pd.DataFrame()
 
-    retained_mask = pair_costs["deployment_status"].astype(str).eq("baseline_retained")
     summary = (
         pair_costs.groupby("warehouse_id", dropna=False)
         .agg(
