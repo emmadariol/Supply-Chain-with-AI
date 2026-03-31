@@ -215,10 +215,13 @@ outputs/*
 !outputs/README.md
 !outputs/figures/
 !outputs/tables/
+!outputs/optimization/
 outputs/figures/*
 !outputs/figures/.gitkeep
 outputs/tables/*
 !outputs/tables/.gitkeep
+outputs/optimization/*
+!outputs/optimization/new_sourcing_recommendation.csv
 
 # Local experiment artifacts
 *.parquet
