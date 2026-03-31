@@ -26,6 +26,7 @@ from src.preprocessing import (
     normalize_policy_config,
     write_local_preprocessing_outputs,
 )
+from src.warehouse_summary import build_warehouse_summary_artifacts
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -356,7 +357,25 @@ def run_pipeline(config: PipelineRunConfig, *, output_dir: Path = DEFAULT_OUTPUT
     raw_comparison_path = output_dir / f"integrated_milp_raw_backtest_comparison{artifact_suffix}.parquet"
     deployed_comparison_path = output_dir / f"integrated_milp_backtest_comparison{artifact_suffix}.parquet"
     baseline_summary_path = output_dir / f"integrated_milp_baseline_summary{artifact_suffix}.parquet"
+    warehouse_summary_path = output_dir / f"integrated_milp_warehouse_summary{artifact_suffix}.parquet"
+    warehouse_top_pairs_path = output_dir / f"integrated_milp_warehouse_top_pairs{artifact_suffix}.parquet"
     selected_config_path = output_dir / f"integrated_milp_selected_config{artifact_suffix}.json"
+
+    _log("Building warehouse summary artifacts")
+    warehouse_summary, warehouse_top_pairs = build_warehouse_summary_artifacts(
+        suggested_panel=raw_panel,
+        deployed_panel=deployed_panel,
+        daily_demand=daily_demand_clean,
+        stockout_penalty_multiplier=float(config.stockout_penalty_multiplier),
+        holding_rate_per_day=float(config.holding_rate_per_day),
+        fixed_transfer_cost=float(config.fixed_transfer_cost),
+        variable_cost_per_ton_km=float(config.variable_cost_per_ton_km),
+        n_jobs=config.n_jobs,
+    )
+    _log(
+        f"Warehouse summary artifacts ready: warehouses={len(warehouse_summary)}, "
+        f"top_pair_rows={len(warehouse_top_pairs)}"
+    )
 
     _log("Writing final artifacts")
     recommendations.to_parquet(raw_recommendations_path, index=False)
@@ -364,6 +383,8 @@ def run_pipeline(config: PipelineRunConfig, *, output_dir: Path = DEFAULT_OUTPUT
     raw_comparison.to_parquet(raw_comparison_path, index=False)
     deployed_comparison.to_parquet(deployed_comparison_path, index=False)
     baseline_summary.to_parquet(baseline_summary_path, index=False)
+    warehouse_summary.to_parquet(warehouse_summary_path, index=False)
+    warehouse_top_pairs.to_parquet(warehouse_top_pairs_path, index=False)
 
     selected_config = {
         "policy_mode": "integrated_milp_precomputed",
@@ -392,6 +413,8 @@ def run_pipeline(config: PipelineRunConfig, *, output_dir: Path = DEFAULT_OUTPUT
         "integrated_milp_raw_backtest_comparison": raw_comparison_path,
         "integrated_milp_backtest_comparison": deployed_comparison_path,
         "integrated_milp_baseline_summary": baseline_summary_path,
+        "integrated_milp_warehouse_summary": warehouse_summary_path,
+        "integrated_milp_warehouse_top_pairs": warehouse_top_pairs_path,
         "integrated_milp_selected_config": selected_config_path,
     }
     _log("Pipeline completed successfully")
@@ -399,25 +422,62 @@ def run_pipeline(config: PipelineRunConfig, *, output_dir: Path = DEFAULT_OUTPUT
 
 
 def _build_arg_parser() -> argparse.ArgumentParser:
+    default_config = PipelineRunConfig()
     parser = argparse.ArgumentParser(
         description="Run the full preprocessing, recommendation, replay, and artifact generation pipeline.",
     )
     parser.add_argument("--output-dir", default=str(DEFAULT_OUTPUT_DIR))
-    parser.add_argument("--target-service-level", type=float, default=0.95)
+    parser.add_argument("--target-service-level", type=float, default=default_config.target_service_level)
     parser.add_argument("--disable-service-constraint", action="store_true")
-    parser.add_argument("--stockout-penalty-multiplier", type=float, default=50.0)
-    parser.add_argument("--holding-rate-per-day", type=float, default=0.02)
-    parser.add_argument("--fixed-transfer-cost", type=float, default=0.2)
-    parser.add_argument("--variable-cost-per-ton-km", type=float, default=0.1)
-    parser.add_argument("--minimum-transfer-qty", type=float, default=1.0)
-    parser.add_argument("--isolation-penalty-weight", type=float, default=0.1)
-    parser.add_argument("--lead-time-normalizer-days", type=float, default=3.0)
-    parser.add_argument("--distance-normalizer-km", type=float, default=400.0)
-    parser.add_argument("--milp-horizon-days", type=int, default=62)
-    parser.add_argument("--milp-time-limit-seconds", type=float, default=60.0)
-    parser.add_argument("--n-jobs", type=int, default=1)
+    parser.add_argument(
+        "--stockout-penalty-multiplier",
+        type=float,
+        default=default_config.stockout_penalty_multiplier,
+    )
+    parser.add_argument(
+        "--holding-rate-per-day",
+        type=float,
+        default=default_config.holding_rate_per_day,
+    )
+    parser.add_argument(
+        "--fixed-transfer-cost",
+        type=float,
+        default=default_config.fixed_transfer_cost,
+    )
+    parser.add_argument(
+        "--variable-cost-per-ton-km",
+        type=float,
+        default=default_config.variable_cost_per_ton_km,
+    )
+    parser.add_argument(
+        "--minimum-transfer-qty",
+        type=float,
+        default=default_config.minimum_transfer_qty,
+    )
+    parser.add_argument(
+        "--isolation-penalty-weight",
+        type=float,
+        default=default_config.isolation_penalty_weight,
+    )
+    parser.add_argument(
+        "--lead-time-normalizer-days",
+        type=float,
+        default=default_config.lead_time_normalizer_days,
+    )
+    parser.add_argument(
+        "--distance-normalizer-km",
+        type=float,
+        default=default_config.distance_normalizer_km,
+    )
+    parser.add_argument("--milp-horizon-days", type=int, default=default_config.milp_horizon_days)
+    parser.add_argument(
+        "--milp-time-limit-seconds",
+        type=float,
+        default=default_config.milp_time_limit_seconds,
+    )
+    parser.add_argument("--n-jobs", type=int, default=default_config.n_jobs)
     parser.add_argument("--sample-network", action="store_true")
-    parser.add_argument("--max-sample-skus", type=int, default=5)
+    parser.add_argument("--max-sample-skus", type=int, default=default_config.max_sample_skus)
     parser.add_argument("--force-rebuild-clean-artifacts", action="store_true")
     return parser
 
