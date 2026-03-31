@@ -35,7 +35,6 @@ DEFAULT_PRECOMPUTED_MILP_CONFIG = {
     "milp_horizon_days": 28,
     "milp_time_limit_seconds": 20.0,
     "milp_relative_gap": 0.01,
-    "enforce_route_fixed_costs": True,
 }
 
 # --- PROJECT IMPORTS ---
@@ -180,7 +179,6 @@ def compute_baseline_summary(
     panel: pd.DataFrame,
     demand: pd.DataFrame,
     n_jobs: int = 1,
-    conserve_network_flows: bool = True,
 ) -> pd.DataFrame:
     baseline_policy = build_policy_frame_from_panel(
         panel,
@@ -191,7 +189,6 @@ def compute_baseline_summary(
         demand,
         baseline_policy,
         n_jobs=n_jobs,
-        conserve_network_flows=conserve_network_flows,
     )
     return summarize_policy_simulation(baseline_sim, demand).rename(
         columns={
@@ -223,9 +220,7 @@ def compute_advanced_deployed_recommendations(
     milp_horizon_days: int,
     milp_time_limit_seconds: float,
     milp_relative_gap: float,
-    enforce_route_fixed_costs: bool,
     n_jobs: int = 1,
-    conserve_network_flows: bool = True,
 ) -> pd.DataFrame:
     cost_config = CostProxyConfig(
         stockout_penalty_multiplier=float(stockout_penalty),
@@ -241,7 +236,6 @@ def compute_advanced_deployed_recommendations(
         horizon_days=int(milp_horizon_days),
         time_limit_seconds=float(milp_time_limit_seconds),
         mip_relative_gap=float(milp_relative_gap),
-        enforce_route_fixed_costs=bool(enforce_route_fixed_costs),
     )
 
     recommendations = recommend_policy_by_integrated_milp(
@@ -267,7 +261,6 @@ def compute_advanced_deployed_recommendations(
         baseline_summary=baseline_summary,
         recommended_policy=recommended_policy,
         n_jobs=n_jobs,
-        conserve_network_flows=conserve_network_flows,
     )
     return apply_replay_acceptance_filter(
         pair_level_panel=panel,
@@ -294,8 +287,6 @@ def recompute_single_sku_deployed_recommendations(
     milp_horizon_days: int,
     milp_time_limit_seconds: float,
     milp_relative_gap: float,
-    enforce_route_fixed_costs: bool,
-    conserve_network_flows: bool = True,
 ) -> pd.DataFrame:
     """Fast-mode rescue path: recompute one SKU with current code to avoid stale artifacts."""
     sku_panel = panel.loc[panel["sku_id"] == sku_id].copy()
@@ -317,7 +308,6 @@ def recompute_single_sku_deployed_recommendations(
         horizon_days=int(milp_horizon_days),
         time_limit_seconds=float(milp_time_limit_seconds),
         mip_relative_gap=float(milp_relative_gap),
-        enforce_route_fixed_costs=bool(enforce_route_fixed_costs),
     )
 
     recommendations = recommend_policy_by_integrated_milp(
@@ -349,7 +339,6 @@ def recompute_single_sku_deployed_recommendations(
         baseline_policy=baseline_policy,
         recommended_policy=recommended_policy,
         n_jobs=1,
-        conserve_network_flows=conserve_network_flows,
     )
     return apply_replay_acceptance_filter(
         pair_level_panel=sku_panel,
@@ -529,11 +518,8 @@ def display_savings_dashboard(selected_row: pd.Series):
     st.caption("These are optimization-objective proxy costs, not replay-realized P&L.")
 
     with st.expander("More detail"):
-        f1, f2, f3 = st.columns(3)
-        f1.metric("Suggested Import / Day", f"{_row_float(selected_row, 'recommended_import_qty_per_day', 0.0):.1f}")
-        f2.metric("Suggested Export / Day", f"{_row_float(selected_row, 'recommended_export_qty_per_day', 0.0):.1f}")
-        f3.metric("Posture", str(selected_row.get("production_posture", "N/A")).replace("_", " ").title())
-        st.caption("Import/export values are advisory only and are not enforced in replay or deployed policy.")
+        st.metric("Posture", str(selected_row.get("production_posture", "N/A")).replace("_", " ").title())
+        st.caption("Policy output is limited to inventory and production controls.")
 
 def display_suggested_policy(selected_row: pd.Series, warehouses_df: pd.DataFrame | None = None):
     """Summarizes the policy the operator should use."""
@@ -542,8 +528,6 @@ def display_suggested_policy(selected_row: pd.Series, warehouses_df: pd.DataFram
     r_rop = _row_float(selected_row, "recommended_reorder_point_units", 0.0)
     r_ss = _row_float(selected_row, "recommended_safety_stock_units", 0.0)
     r_prod = _row_float(selected_row, "recommended_production_rate_per_day", 0.0)
-    r_import = _row_float(selected_row, "recommended_import_qty_per_day", 0.0)
-    r_export = _row_float(selected_row, "recommended_export_qty_per_day", 0.0)
     current_prod = _row_float(selected_row, "avg_production_qty", 0.0)
 
     p1, p2, p3, p4 = st.columns(4)
@@ -556,41 +540,10 @@ def display_suggested_policy(selected_row: pd.Series, warehouses_df: pd.DataFram
         st.metric("Suggested Production Rate", f"{r_prod:.1f}")
         st.caption("units/day (recommended)", help="What the model recommends")
     
-    # Production posture section
-    production_posture = str(selected_row.get("production_posture", "")).lower()
-    production_reason = str(selected_row.get("production_posture_reason", ""))
     st.info(
-        f"**Production Strategy:** {str(selected_row.get('production_posture', 'Unknown')).replace('_', ' ').title()}\n\n"
-        f"{production_reason}"
+        f"**Production Strategy:** {str(selected_row.get('production_posture', 'Unknown')).replace('_', ' ').title()}"
     )
-    
-    st.caption("Reorder point, safety stock, and production are enforced. Import/export guidance below is advisory only.")
 
-    # Display daily import need and import source
-    if r_import > 0 or "import" in production_posture or "no_local_production" in production_posture:
-        import_info = f"**Suggested Daily Import Need:** {r_import:.1f} units/day"
-        source_wh = _row_scalar(selected_row, "recommended_import_source_warehouse")
-        lead_time = _row_float(selected_row, "source_lead_time_days", np.nan)
-        distance = _row_float(selected_row, "source_distance_km", np.nan)
-        
-        if pd.notna(source_wh) and warehouses_df is not None and not warehouses_df.empty:
-            source_wh_info = warehouses_df.loc[warehouses_df["warehouse_id"] == source_wh]
-            if not source_wh_info.empty:
-                wh_name = source_wh_info.iloc[0].get("name", str(source_wh))
-                wh_city = source_wh_info.iloc[0].get("city", "")
-                location_str = f"{wh_name} ({wh_city})" if wh_city else wh_name
-                
-                import_info += f"\n\n **Primary Import Source:** {location_str}"
-                if not pd.isna(lead_time):
-                    import_info += f" | Lead Time: {lead_time:.1f} days"
-                if not pd.isna(distance):
-                    import_info += f" | Distance: {distance:.0f} km"
-        
-        st.info(import_info)
-    
-    if r_export > 0:
-        st.success(f"Suggested export capacity: {r_export:.1f} units/day to support network demands.")
-    
     st.caption("These are the main settings the operator should use for this warehouse-SKU pair.")
 
 def summarize_simulation_kpis(sim_df, pair_history):
@@ -634,7 +587,15 @@ def compute_replay_cost_components(
     )
 
     outbound = pd.to_numeric(sim_df.get("sim_shipped_to_network_qty", 0.0), errors="coerce").fillna(0.0).clip(lower=0.0)
-    inbound = pd.to_numeric(sim_df.get("sim_policy_import_arrivals_qty", 0.0), errors="coerce").fillna(0.0).clip(lower=0.0)
+    policy_inbound = pd.to_numeric(
+        sim_df.get("sim_policy_import_arrivals_qty", 0.0),
+        errors="coerce",
+    ).fillna(0.0).clip(lower=0.0)
+    observed_inbound = pd.to_numeric(
+        sim_df.get("sim_observed_received_qty", 0.0),
+        errors="coerce",
+    ).fillna(0.0).clip(lower=0.0)
+    inbound = policy_inbound + observed_inbound
     transfer_units = float(outbound.sum() + inbound.sum())
     transfer_events = float(outbound.gt(0.0).sum() + inbound.gt(0.0).sum())
     variable_cost = (
@@ -659,10 +620,6 @@ def build_policy_frame(
     rop_key,
     ss_key,
     prod=None,
-    import_qty=None,
-    export_qty=None,
-    import_lead_time=None,
-    include_advisory_network_controls: bool = False,
 ):
     """Standardized policy frame for simulation engine."""
     policy_row = {
@@ -676,16 +633,6 @@ def build_policy_frame(
             np.nan if prod is None else float(prod)
         ),
     }
-    if include_advisory_network_controls:
-        policy_row["recommended_import_qty_per_day"] = (
-            np.nan if import_qty is None else float(import_qty)
-        )
-        policy_row["recommended_export_qty_per_day"] = (
-            np.nan if export_qty is None else float(export_qty)
-        )
-        policy_row["policy_import_lead_time_days"] = (
-            np.nan if import_lead_time is None else float(import_lead_time)
-        )
     return pd.DataFrame([policy_row])
 
 # --- APP EXECUTION ---
@@ -704,7 +651,6 @@ except Exception as e:
 # Parallel CPU replay remains available in notebooks/CLI pipelines.
 default_replay_n_jobs = 1
 replay_n_jobs = default_replay_n_jobs
-default_conserve_network_flows = True
 
 # --- SIDEBAR: OPERATOR CONTROLS ---
 st.sidebar.title("Operator Controls")
@@ -726,7 +672,6 @@ default_distance_normalizer_km = float(selected_policy_config.get("distance_norm
 default_milp_horizon_days = int(selected_policy_config.get("milp_horizon_days", 28))
 default_milp_time_limit = float(selected_policy_config.get("milp_time_limit_seconds", 20.0))
 default_milp_gap = float(selected_policy_config.get("milp_relative_gap", 0.01))
-default_enforce_route_fixed_costs = bool(selected_policy_config.get("enforce_route_fixed_costs", True))
 
 target_sl = default_target_sl
 stockout_p = default_stockout_p
@@ -740,7 +685,6 @@ distance_normalizer_km = default_distance_normalizer_km
 milp_horizon_days = default_milp_horizon_days
 milp_time_limit = default_milp_time_limit
 milp_gap = default_milp_gap
-enforce_route_fixed_costs = default_enforce_route_fixed_costs
 target_service_level_for_solver: float | None = default_target_sl
 
 st.sidebar.markdown("---")
@@ -767,7 +711,6 @@ if run_mode == "Fast mode (precomputed)":
     st.sidebar.caption(f"MILP horizon days: {milp_horizon_days}")
     st.sidebar.caption(f"MILP time limit (sec): {milp_time_limit:.1f}")
     st.sidebar.caption(f"MILP relative gap: {milp_gap:.3f}")
-    st.sidebar.caption(f"Enforce fixed route costs: {'on' if enforce_route_fixed_costs else 'off'}")
 else:
     st.sidebar.subheader("Advanced Parameters")
     enforce_service_constraint = st.sidebar.toggle(
@@ -874,11 +817,6 @@ else:
         key="adv_milp_gap",
     )
     replay_n_jobs = default_replay_n_jobs
-    enforce_route_fixed_costs = st.sidebar.toggle(
-        "Enforce fixed route costs",
-        value=default_enforce_route_fixed_costs,
-        key="adv_enforce_route_fixed_costs",
-    )
 
     target_service_level_for_solver = target_sl if enforce_service_constraint else None
     run_advanced = st.sidebar.button(
@@ -891,7 +829,6 @@ else:
         panel=data["panel"],
         demand=data["demand"],
         n_jobs=replay_n_jobs,
-        conserve_network_flows=default_conserve_network_flows,
     )
 
     signature = (
@@ -907,9 +844,7 @@ else:
         int(milp_horizon_days),
         round(float(milp_time_limit), 6),
         round(float(milp_gap), 6),
-        bool(enforce_route_fixed_costs),
         int(replay_n_jobs),
-        bool(default_conserve_network_flows),
     )
     has_cached_advanced = "advanced_deployed_recs" in st.session_state
     cached_signature = st.session_state.get("advanced_signature")
@@ -935,9 +870,7 @@ else:
                 milp_horizon_days=milp_horizon_days,
                 milp_time_limit_seconds=milp_time_limit,
                 milp_relative_gap=milp_gap,
-                enforce_route_fixed_costs=enforce_route_fixed_costs,
                 n_jobs=replay_n_jobs,
-                conserve_network_flows=default_conserve_network_flows,
             )
         st.session_state["advanced_deployed_recs"] = deployed_recs
         st.session_state["advanced_signature"] = signature
@@ -972,39 +905,6 @@ selected_row = full_panel.loc[
     (full_panel["warehouse_id"] == sel_wh) & (full_panel["sku_id"] == sel_sku)
 ].iloc[0].copy()
 
-stale_artifact_marker = "Applied minimum local production floor for active-demand pair."
-selected_reason = str(_row_scalar(selected_row, "production_posture_reason", ""))
-if run_mode == "Fast mode (precomputed)" and stale_artifact_marker in selected_reason:
-    with st.spinner("Refreshing selected SKU recommendation with current policy engine..."):
-        refreshed_sku = recompute_single_sku_deployed_recommendations(
-            panel=data["panel"],
-            demand=data["demand"],
-            distances=data["distances"],
-            sku_id=str(sel_sku),
-            target_service_level=target_service_level_for_solver,
-            stockout_penalty=stockout_p,
-            holding_rate=hold_rate,
-            fixed_transfer_cost=fixed_transfer_cost,
-            variable_cost_per_ton_km=variable_cost_km,
-            minimum_transfer_qty=minimum_transfer_qty,
-            isolation_penalty_weight=isolation_penalty,
-            lead_time_normalizer_days=lead_time_normalizer_days,
-            distance_normalizer_km=distance_normalizer_km,
-            milp_horizon_days=milp_horizon_days,
-            milp_time_limit_seconds=milp_time_limit,
-            milp_relative_gap=milp_gap,
-            enforce_route_fixed_costs=enforce_route_fixed_costs,
-            conserve_network_flows=default_conserve_network_flows,
-        )
-    refreshed_row = refreshed_sku.loc[
-        (refreshed_sku["warehouse_id"] == sel_wh) & (refreshed_sku["sku_id"] == sel_sku)
-    ]
-    if not refreshed_row.empty:
-        refreshed_series = refreshed_row.iloc[0]
-        for col, value in refreshed_series.items():
-            selected_row[col] = value
-        st.info("Selected pair was recomputed live because fast-mode artifact was generated with an older production-floor rule.")
-
 pair_history = data["demand"].loc[
     (data["demand"]["warehouse_id"] == sel_wh) & (data["demand"]["sku_id"] == sel_sku)
 ].copy()
@@ -1032,12 +932,10 @@ base_pol_df = build_policy_frame(
 rec_sim = simulate_inventory_path(
     pair_history,
     rec_pol_df,
-    conserve_network_flows=default_conserve_network_flows,
 )
 base_sim = simulate_inventory_path(
     pair_history,
     base_pol_df,
-    conserve_network_flows=default_conserve_network_flows,
 )
 rk = summarize_simulation_kpis(rec_sim, pair_history)
 bk = summarize_simulation_kpis(base_sim, pair_history)
@@ -1052,9 +950,6 @@ delta_avg_stock = deployed_k["avg_inventory"] - bk["avg_inventory"]
 unit_cost = _row_float(active_row, "unit_cost_eur", 0.0)
 unit_weight_kg = _row_float(active_row, "unit_weight_kg", 0.0)
 baseline_distance_km = _row_float(active_row, "inbound_distance_km_median", 0.0)
-recommended_distance_km = _row_float(active_row, "source_distance_km", np.nan)
-if np.isnan(recommended_distance_km):
-    recommended_distance_km = baseline_distance_km
 baseline_isolation = max(_row_float(active_row, "baseline_warehouse_isolation_factor", 1.0), 1.0)
 deployed_isolation = max(_row_float(active_row, "recommended_warehouse_isolation_factor", baseline_isolation), 1.0)
 baseline_replay_costs = compute_replay_cost_components(
@@ -1076,7 +971,7 @@ deployed_replay_costs = compute_replay_cost_components(
     holding_rate_per_day=float(hold_rate),
     fixed_transfer_cost=float(fixed_transfer_cost),
     variable_cost_per_ton_km=float(variable_cost_km),
-    distance_km=recommended_distance_km,
+    distance_km=baseline_distance_km,
     isolation_factor=deployed_isolation,
 )
 

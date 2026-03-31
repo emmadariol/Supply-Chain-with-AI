@@ -1,57 +1,125 @@
-# Adaptive Inventory Policy Optimization for Multi-Warehouse Supply Chains
+# Supply Chain with AI
 
-Repository scaffold for a hackathon project focused on improving `(warehouse, SKU)` inventory policies through adaptive safety stock and reorder point recommendations.
+An AI-powered decision support system for multi-warehouse inventory policy design.
 
-## Project goal
+This project helps supply chain teams redesign `(warehouse, SKU)` policies using historical operational data, optimization, and replay-based validation. The system recommends how much stock to protect, when to reorder, and how much to produce locally, then shows the business impact through an interactive demo.
 
-We treat the existing configuration in `warehouse_product_config.parquet` as the incumbent policy baseline, redesign policy parameters using historical operational behavior, and backtest the new policy against the baseline.
+## The Pitch
 
-Primary evaluation targets:
+Supply chains rarely fail because teams lack data. They fail because turning raw operational history into reliable daily decisions is slow, fragmented, and hard to validate.
 
-- lower stockout rate
-- lower unmet demand
-- similar or lower average inventory
-- transparent, reproducible policy recommendations
+This project closes that gap by combining:
 
-## Repository structure
+- clean operational data pipelines
+- optimization-driven inventory policy design
+- replay-based policy validation on historical demand
+- an interactive Streamlit interface for scenario exploration
+
+The result is a system that can move from raw parquet files to actionable warehouse-SKU recommendations with clear service, inventory, and cost implications.
+
+## What The System Delivers
+
+For each warehouse-SKU pair, the system produces:
+
+- recommended reorder point
+- recommended safety stock
+- recommended production rate
+
+These recommendations are designed to improve service resilience while controlling inventory exposure and replenishment cost.
+
+## How It Works
+
+### 1. Data Preparation
+
+The pipeline loads local parquet datasets and builds a modeling-ready view of the network:
+
+- demand history
+- stock evolution
+- production
+- receipts and outbound network movement
+- warehouse and product attributes
+- inbound distance and lead-time proxies
+
+### 2. Policy Optimization
+
+The optimization layer designs inventory policies using:
+
+- demand behavior
+- lead times
+- distance-driven replenishment exposure
+- stockout penalties
+- holding cost assumptions
+- local production capacity
+
+The core optimizer is an integrated MILP that recommends reorder point, safety stock, and production policy for each pair.
+
+### 3. Replay Validation
+
+Recommended policies are replayed on historical daily demand to measure:
+
+- stockout reduction
+- unmet demand reduction
+- fill-rate improvement
+- inventory impact
+- replenishment behavior
+
+This creates a practical bridge between optimization output and operational realism.
+
+### 4. Deployment Filter
+
+Only recommendations that hold up in replay are retained as deployed recommendations, creating a safer path from model output to decision support.
+
+## Demo Experience
+
+The Streamlit app provides:
+
+- a fast mode backed by saved recommendation artifacts
+- an advanced mode that recomputes recommendations live
+- pair-level policy comparison
+- replay-based cost views
+- interactive warehouse / SKU exploration
+
+This makes the project suitable both for technical review and for business-facing demo sessions.
+
+## Repo Structure
 
 ```text
 .
 ├── README.md
 ├── requirements.txt
-├── data/
-│   └── README.md
-├── notebooks/
-│   ├── 01_data_audit.ipynb
-│   ├── 02_policy_design.ipynb
-│   └── 03_backtest_and_demo.ipynb
-├── src/
-│   ├── __init__.py
-│   ├── data_loading.py
-│   ├── validation.py
-│   ├── feature_engineering.py
-│   ├── policy_baseline.py
-│   ├── policy_adaptive.py
-│   ├── backtest.py
-│   ├── metrics.py
-│   └── demo_helpers.py
 ├── app/
 │   └── streamlit_app.py
-└── outputs/
-    ├── README.md
-    ├── figures/
-    └── tables/
+├── data/
+├── notebooks/
+│   ├── 01_data_audit.ipynb
+│   ├── 02_integrated_milp_policy.ipynb
+│   ├── 03_backtest_and_demo.ipynb
+│   ├── 04_location.ipynb
+│   └── 05_optimal_distribution.ipynb
+├── outputs/
+│   └── tables/
+├── src/
+│   ├── backtest.py
+│   ├── data_loading.py
+│   ├── metrics.py
+│   ├── policy_adaptive.py
+│   ├── preprocessing.py
+│   └── ...
+└── tests/
 ```
 
-## Data policy
+## Main Workflow
 
-Datasets must stay local and must not be committed to the repository.
+The main project flow is:
 
-- Put raw parquet files under [data/]
-- The root [`.gitignore`] excludes datasets and generated outputs.
-- Keep only lightweight documentation and placeholders tracked in Git.
+1. Audit and prepare the data in `notebooks/01_data_audit.ipynb`
+2. Generate recommendations in `notebooks/02_integrated_milp_policy.ipynb`
+3. Validate and compare policies in `notebooks/03_backtest_and_demo.ipynb`
+4. Explore outcomes in `app/streamlit_app.py`
 
-Expected local files:
+## Data Inputs
+
+Expected local datasets:
 
 - `warehouse_product_config.parquet`
 - `daily_demand.parquet`
@@ -60,31 +128,46 @@ Expected local files:
 - `warehouses.parquet`
 - `inter_warehouse_shipments.parquet`
 
-## Quick start
+## Saved Outputs
+
+The project can materialize reusable artifacts under `outputs/tables/`, including:
+
+- `daily_demand_clean.parquet`
+- `pair_level_panel.parquet`
+- `integrated_milp_deployed_recommendations.parquet`
+- `integrated_milp_selected_config.json`
+
+These artifacts support fast iteration and demo-ready execution.
+
+## Quick Start
 
 ```bash
 python -m venv .venv
 source .venv/bin/activate
 pip install -r requirements.txt
+python -m src.pipeline_run
 streamlit run app/streamlit_app.py
 ```
 
+The pipeline command regenerates the clean modeling tables, integrated MILP recommendations, deployed recommendations, replay comparison tables, and the saved config used by the app.
+By default, it uses the current notebook `02_integrated_milp_policy.ipynb` parameter set.
 
-## Planned workflow
+Execution scope options:
 
-1. Audit dataset quality and logical consistency.
-2. Characterize demand by warehouse and SKU.
-3. Define the incumbent baseline policy.
-4. Compute adaptive safety stock and reorder point recommendations.
-5. Backtest baseline versus adaptive policy on a holdout window.
-6. Expose results in a lightweight demo.
+- full network
+  `python -m src.pipeline_run`
+- sample network
+  `python -m src.pipeline_run --sample-network --max-sample-skus 5`
 
-## Current status
+## Why It Matters
 
-This scaffold provides the initial repo basis only:
+This project is not just a forecasting or dashboard exercise. It is a decision system.
 
-- project directories
-- starter notebooks
-- minimal source module stubs
-- a Streamlit placeholder app
-- ignore rules for local data and generated artifacts
+It connects:
+
+- historical operational reality
+- optimization-based policy design
+- simulation-style validation
+- a user-facing interface for decision makers
+
+That combination makes it valuable for supply chain teams that want better inventory decisions without relying on static rules or opaque black-box outputs.

@@ -38,7 +38,6 @@ class IntegratedMILPConfig:
     solver_names: tuple[str, ...] = ("SCIP", "CBC_MIXED_INTEGER_PROGRAMMING")
     time_limit_seconds: float = 20.0
     mip_relative_gap: float = 0.01
-    enforce_route_fixed_costs: bool = True
 
 
 class IntegratedMILPSolveError(RuntimeError):
@@ -55,6 +54,18 @@ class IntegratedMILPSolveError(RuntimeError):
         super().__init__(detail + ".")
 
 
+REDISTRIBUTION_RECOMMENDATION_COLUMNS: tuple[str, ...] = (
+    "recommended_import_source_warehouse",
+    "recommended_import_qty_per_day",
+    "recommended_export_qty_per_day",
+    "source_lead_time_days",
+    "source_distance_km",
+    "source_surplus_after_allocation",
+    "uncovered_import_need_qty_per_day",
+    "production_reduction_recommendation_qty_per_day",
+)
+
+
 def _to_scalar(value: object) -> object:
     """Unwrap duplicate-label Series values into a single scalar."""
     if isinstance(value, pd.Series):
@@ -63,6 +74,11 @@ def _to_scalar(value: object) -> object:
         non_null = value.dropna()
         return non_null.iloc[0] if not non_null.empty else value.iloc[0]
     return value
+
+
+def _drop_redistribution_recommendation_columns(df: pd.DataFrame) -> pd.DataFrame:
+    """Remove redistribution-advisory fields from exposed policy outputs."""
+    return df.drop(columns=list(REDISTRIBUTION_RECOMMENDATION_COLUMNS), errors="ignore")
 
 
 def _to_nonnegative_float(value: object, default: float = 0.0) -> float:
@@ -438,283 +454,6 @@ def _build_baseline_scaled_policy(
     }
 
 
-def _allocate_network_redistribution(
-    recommendations_df: pd.DataFrame,
-    pair_level_panel: pd.DataFrame,
-    warehouse_distances: pd.DataFrame | None,
-) -> pd.DataFrame:
-    try:
-        from ortools.linear_solver import pywraplp
-    except ImportError:
-        raise RuntimeError(
-            "OR-Tools is required for network redistribution allocation (heuristic path removed)."
-        )
-
-    return _allocate_network_redistribution_ortools(
-        recommendations_df=recommendations_df,
-        pair_level_panel=pair_level_panel,
-        warehouse_distances=warehouse_distances,
-        pywraplp=pywraplp,
-    )
-
-
-def _allocate_network_redistribution_ortools(
-    recommendations_df: pd.DataFrame,
-    pair_level_panel: pd.DataFrame,
-    warehouse_distances: pd.DataFrame | None,
-    pywraplp,
-) -> pd.DataFrame:
-    """
-    Allocate SKU deficits to surplus warehouses with OR-Tools.
-
-    For each SKU, solve a continuous linear program:
-    - decision variable x[i,j] = quantity/day moved from source i to destination j
-    - slack variable u[j] = uncovered deficit for destination j
-    - objective = minimize sum((distance + lead_time) * x[i,j]) + big_penalty * sum(u[j])
-    - constraints:
-      * outbound from a source <= surplus at that source
-      * inbound to a destination + slack == deficit at that destination
-    """
-    result = recommendations_df.copy()
-
-    result["recommended_import_source_warehouse"] = pd.NA
-    result["recommended_import_qty_per_day"] = 0.0
-    result["recommended_export_qty_per_day"] = 0.0
-    result["source_lead_time_days"] = np.nan
-    result["source_distance_km"] = np.nan
-    result["source_surplus_after_allocation"] = 0.0
-    result["uncovered_import_need_qty_per_day"] = 0.0
-    result["production_reduction_recommendation_qty_per_day"] = 0.0
-
-    if warehouse_distances is None or warehouse_distances.empty:
-        return result
-
-    route_cols = [
-        "from_warehouse_id",
-        "to_warehouse_id",
-        "lead_time_days",
-        "distance_km",
-    ]
-    if not all(col in warehouse_distances.columns for col in route_cols):
-        return result
-
-    route_df = warehouse_distances[route_cols].dropna(subset=["from_warehouse_id", "to_warehouse_id"]).copy()
-    route_df = route_df.loc[route_df["from_warehouse_id"] != route_df["to_warehouse_id"]]
-    route_df["lead_time_days"] = pd.to_numeric(route_df["lead_time_days"], errors="coerce")
-    route_df["distance_km"] = pd.to_numeric(route_df["distance_km"], errors="coerce")
-    route_df = route_df.dropna(subset=["lead_time_days", "distance_km"])
-    if route_df.empty:
-        return result
-    route_df["route_cost"] = route_df["distance_km"] + route_df["lead_time_days"]
-
-    enriched = result.merge(
-        pair_level_panel[
-            ["warehouse_id", "sku_id", "avg_demand_qty", "production_rate_per_day", "avg_production_qty"]
-        ],
-        on=["warehouse_id", "sku_id"],
-        how="left",
-    )
-    enriched["avg_demand_qty"] = pd.to_numeric(enriched["avg_demand_qty"], errors="coerce").fillna(0.0)
-    enriched["production_rate_per_day"] = pd.to_numeric(
-        enriched["production_rate_per_day"], errors="coerce"
-    ).fillna(0.0)
-    enriched["avg_production_qty"] = pd.to_numeric(
-        enriched["avg_production_qty"], errors="coerce"
-    ).fillna(0.0)
-    enriched["recommended_production_rate_per_day"] = pd.to_numeric(
-        enriched["recommended_production_rate_per_day"], errors="coerce"
-    ).fillna(0.0)
-    enriched["effective_production_capacity"] = enriched["production_rate_per_day"].where(
-        enriched["production_rate_per_day"] > 0.0,
-        enriched["avg_production_qty"],
-    )
-
-    zero_capacity_mask = enriched["effective_production_capacity"] <= 0
-    enriched.loc[zero_capacity_mask, "production_posture"] = "no_local_production"
-    enriched.loc[zero_capacity_mask, "recommended_production_rate_per_day"] = 0.0
-    enriched.loc[
-        zero_capacity_mask,
-        "production_posture_reason",
-    ] = "Configured local production capacity is zero, so this pair is forced to import-only."
-
-    for sku_id, sku_rows in enriched.groupby("sku_id", dropna=False):
-        wh_ids = sku_rows["warehouse_id"].tolist()
-        demand_map = {
-            row["warehouse_id"]: max(float(row["avg_demand_qty"]), 0.0)
-            for _, row in sku_rows.iterrows()
-        }
-        capacity_map = {
-            row["warehouse_id"]: max(float(row.get("effective_production_capacity", 0.0)), 0.0)
-            for _, row in sku_rows.iterrows()
-        }
-        production_map = {
-            row["warehouse_id"]: min(
-                max(float(row["recommended_production_rate_per_day"]), 0.0),
-                capacity_map[row["warehouse_id"]],
-            )
-            for _, row in sku_rows.iterrows()
-        }
-
-        surplus_map = {
-            wh_id: max(production_map[wh_id] - demand_map[wh_id], 0.0)
-            for wh_id in wh_ids
-        }
-        deficit_map = {
-            wh_id: max(demand_map[wh_id] - production_map[wh_id], 0.0)
-            for wh_id in wh_ids
-        }
-
-        source_ids = [wh_id for wh_id in wh_ids if surplus_map[wh_id] > 0]
-        dest_ids = [wh_id for wh_id in wh_ids if deficit_map[wh_id] > 0]
-        if not source_ids and not dest_ids:
-            continue
-
-        sku_routes = route_df.loc[
-            route_df["from_warehouse_id"].isin(source_ids)
-            & route_df["to_warehouse_id"].isin(dest_ids)
-        ].copy()
-
-        allocations: list[dict[str, float | str]] = []
-        surplus_remaining = {wh_id: float(surplus_map[wh_id]) for wh_id in wh_ids}
-        deficit_remaining = {wh_id: float(deficit_map[wh_id]) for wh_id in wh_ids}
-
-        if source_ids and dest_ids:
-            solver = pywraplp.Solver.CreateSolver("GLOP")
-            if solver is None:
-                raise RuntimeError("OR-Tools GLOP solver is unavailable for redistribution allocation.")
-
-            flow_vars: dict[tuple[str, str], object] = {}
-            route_lookup: dict[tuple[str, str], dict[str, float | str]] = {}
-            for _, route in sku_routes.iterrows():
-                source_id = route["from_warehouse_id"]
-                dest_id = route["to_warehouse_id"]
-                var_key = (source_id, dest_id)
-                flow_vars[var_key] = solver.NumVar(0.0, solver.infinity(), f"x_{sku_id}_{source_id}_{dest_id}")
-                route_lookup[var_key] = {
-                    "lead_time_days": float(route["lead_time_days"]),
-                    "distance_km": float(route["distance_km"]),
-                    "route_cost": float(route["route_cost"]),
-                }
-
-            slack_vars = {
-                dest_id: solver.NumVar(0.0, solver.infinity(), f"u_{sku_id}_{dest_id}")
-                for dest_id in dest_ids
-            }
-
-            for source_id in source_ids:
-                solver.Add(
-                    sum(
-                        flow_vars[(source_id, dest_id)]
-                        for dest_id in dest_ids
-                        if (source_id, dest_id) in flow_vars
-                    ) <= surplus_map[source_id]
-                )
-
-            for dest_id in dest_ids:
-                solver.Add(
-                    sum(
-                        flow_vars[(source_id, dest_id)]
-                        for source_id in source_ids
-                        if (source_id, dest_id) in flow_vars
-                    ) + slack_vars[dest_id] == deficit_map[dest_id]
-                )
-
-            max_route_cost = float(sku_routes["route_cost"].max()) if not sku_routes.empty else 1.0
-            slack_penalty = max(max_route_cost * 10.0 + 1.0, 1.0)
-
-            objective = solver.Objective()
-            for var_key, var in flow_vars.items():
-                objective.SetCoefficient(var, route_lookup[var_key]["route_cost"])
-            for slack_var in slack_vars.values():
-                objective.SetCoefficient(slack_var, slack_penalty)
-            objective.SetMinimization()
-
-            status = solver.Solve()
-            optimal_statuses = {
-                pywraplp.Solver.OPTIMAL,
-                pywraplp.Solver.FEASIBLE,
-            }
-            if status not in optimal_statuses:
-                raise RuntimeError(f"OR-Tools redistribution LP failed for SKU '{sku_id}' with status={status}.")
-
-            for (source_id, dest_id), var in flow_vars.items():
-                allocated_qty = float(var.solution_value())
-                if allocated_qty <= 1e-9:
-                    continue
-                allocations.append(
-                    {
-                        "sku_id": sku_id,
-                        "from_warehouse_id": source_id,
-                        "to_warehouse_id": dest_id,
-                        "allocated_qty": allocated_qty,
-                        "lead_time_days": float(route_lookup[(source_id, dest_id)]["lead_time_days"]),
-                        "distance_km": float(route_lookup[(source_id, dest_id)]["distance_km"]),
-                        "route_cost": float(route_lookup[(source_id, dest_id)]["route_cost"]),
-                    }
-                )
-
-            for source_id in wh_ids:
-                total_outbound = sum(
-                    float(flow_vars[(source_id, dest_id)].solution_value())
-                    for dest_id in dest_ids
-                    if (source_id, dest_id) in flow_vars
-                )
-                surplus_remaining[source_id] = max(float(surplus_map[source_id]) - total_outbound, 0.0)
-
-            for dest_id in wh_ids:
-                if dest_id in slack_vars:
-                    deficit_remaining[dest_id] = max(float(slack_vars[dest_id].solution_value()), 0.0)
-
-        alloc_df = pd.DataFrame(allocations)
-
-        for wh_id in wh_ids:
-            row_selector = (enriched["sku_id"] == sku_id) & (enriched["warehouse_id"] == wh_id)
-
-            if not alloc_df.empty:
-                inbound_alloc = alloc_df.loc[alloc_df["to_warehouse_id"] == wh_id].copy()
-                outbound_alloc = alloc_df.loc[alloc_df["from_warehouse_id"] == wh_id].copy()
-            else:
-                inbound_alloc = pd.DataFrame()
-                outbound_alloc = pd.DataFrame()
-
-            total_inbound = float(inbound_alloc["allocated_qty"].sum()) if not inbound_alloc.empty else 0.0
-            total_outbound = float(outbound_alloc["allocated_qty"].sum()) if not outbound_alloc.empty else 0.0
-
-            enriched.loc[row_selector, "recommended_import_qty_per_day"] = total_inbound
-            enriched.loc[row_selector, "recommended_export_qty_per_day"] = total_outbound
-            enriched.loc[row_selector, "uncovered_import_need_qty_per_day"] = float(deficit_remaining[wh_id])
-            enriched.loc[row_selector, "source_surplus_after_allocation"] = float(surplus_remaining[wh_id])
-
-            if not inbound_alloc.empty:
-                primary_inbound = inbound_alloc.sort_values(
-                    ["allocated_qty", "route_cost", "lead_time_days", "distance_km"],
-                    ascending=[False, True, True, True],
-                    na_position="last",
-                ).iloc[0]
-                enriched.loc[row_selector, "recommended_import_source_warehouse"] = primary_inbound["from_warehouse_id"]
-                enriched.loc[row_selector, "source_lead_time_days"] = primary_inbound["lead_time_days"]
-                enriched.loc[row_selector, "source_distance_km"] = primary_inbound["distance_km"]
-
-            reduction_qty = max(float(surplus_remaining[wh_id]), 0.0)
-            enriched.loc[row_selector, "production_reduction_recommendation_qty_per_day"] = reduction_qty
-
-            if reduction_qty > 0:
-                new_rate = max(production_map[wh_id] - reduction_qty, 0.0)
-                enriched.loc[row_selector, "recommended_production_rate_per_day"] = float(np.ceil(new_rate))
-                posture = str(enriched.loc[row_selector, "production_posture"].iloc[0])
-                if posture in {"maintain_local_production", "increase_local_production"}:
-                    enriched.loc[row_selector, "production_posture"] = "reduce_local_production"
-                    enriched.loc[
-                        row_selector,
-                        "production_posture_reason",
-                    ] = (
-                        "This warehouse has persistent net surplus after OR-Tools redistribution; "
-                        "reducing local production is recommended."
-                    )
-
-    return enriched[result.columns.tolist()]
-
-
 def _ensure_posture_consistency(recommendations_df: pd.DataFrame) -> pd.DataFrame:
     """
     Final safeguard: ensure production posture is consistent with recommended production rate.
@@ -956,12 +695,9 @@ def recommend_policy_by_cost_proxy(
         )
 
     recommendations_df = pd.DataFrame(recommendations)
-    allocated_recommendations = _allocate_network_redistribution(
-        recommendations_df=recommendations_df,
-        pair_level_panel=pair_level_panel,
-        warehouse_distances=warehouse_distances,
+    return _drop_redistribution_recommendation_columns(
+        _ensure_posture_consistency(recommendations_df)
     )
-    return _ensure_posture_consistency(allocated_recommendations)
 
 
 def _create_mip_solver(pywraplp, config: IntegratedMILPConfig):
@@ -1005,7 +741,6 @@ def _solver_status_name(pywraplp, status: int) -> str:
 def _integrated_milp_rows_for_sku(
     sku_panel: pd.DataFrame,
     sku_demand: pd.DataFrame,
-    route_df: pd.DataFrame,
     cost_config: CostProxyConfig,
     milp_config: IntegratedMILPConfig,
     target_service_level: float | None,
@@ -1017,7 +752,7 @@ def _integrated_milp_rows_for_sku(
         warehouse_key_to_raw[str(raw_warehouse_id)] = raw_warehouse_id
     warehouses = list(warehouse_key_to_raw.keys())
     if not warehouses:
-        return []
+        return [], "EMPTY_INPUT", None
 
     day_values = sorted(pd.to_numeric(sku_demand["day_index"], errors="coerce").dropna().astype(int).unique().tolist())
     if not day_values:
@@ -1070,29 +805,6 @@ def _integrated_milp_rows_for_sku(
         for wh in warehouses
     }
 
-    unit_weight_kg = _to_nonnegative_float(
-        sku_panel["unit_weight_kg"].dropna().median() if "unit_weight_kg" in sku_panel.columns else 0.0,
-        default=0.0,
-    )
-    unit_weight_tons = unit_weight_kg / 1000.0
-
-    routes_for_sku = route_df.loc[
-        route_df["from_warehouse_id"].astype(str).isin(warehouses)
-        & route_df["to_warehouse_id"].astype(str).isin(warehouses)
-        & (route_df["from_warehouse_id"].astype(str) != route_df["to_warehouse_id"].astype(str))
-    ].copy()
-
-    routes: list[tuple[str, str, int, float, float]] = []
-    route_lookup: dict[tuple[str, str], tuple[int, float, float]] = {}
-    for _, route in routes_for_sku.iterrows():
-        source_id = str(route["from_warehouse_id"])
-        dest_id = str(route["to_warehouse_id"])
-        lead_time_days = int(max(round(_to_nonnegative_float(route["lead_time_days"], default=1.0)), 1))
-        distance_km = _to_nonnegative_float(route["distance_km"], default=0.0)
-        variable_cost = float(cost_config.variable_cost_per_ton_km) * distance_km * unit_weight_tons
-        routes.append((source_id, dest_id, lead_time_days, distance_km, variable_cost))
-        route_lookup[(source_id, dest_id)] = (lead_time_days, distance_km, variable_cost)
-
     total_demand = sum(demand_map.get((wh, t), 0.0) for wh in warehouses for t in range(horizon_len))
     total_initial = sum(initial_stock.values())
     total_capacity = sum(production_cap.values()) * horizon_len
@@ -1122,7 +834,15 @@ def _integrated_milp_rows_for_sku(
         for wh in warehouses
     }
     supplier_variable_cost = {
-        wh: float(cost_config.variable_cost_per_ton_km) * supplier_distance[wh] * unit_weight_tons
+        wh: float(cost_config.variable_cost_per_ton_km)
+        * supplier_distance[wh]
+        * (
+            _to_nonnegative_float(
+                sku_panel["unit_weight_kg"].dropna().median() if "unit_weight_kg" in sku_panel.columns else 0.0,
+                default=0.0,
+            )
+            / 1000.0
+        )
         for wh in warehouses
     }
 
@@ -1142,24 +862,11 @@ def _integrated_milp_rows_for_sku(
     production_var: dict[tuple[str, int], object] = {}
     served_var: dict[tuple[str, int], object] = {}
     unmet_var: dict[tuple[str, int], object] = {}
-    arrivals_var: dict[tuple[str, int], object] = {}
     order_qty_var: dict[tuple[str, int], object] = {}
     trigger_var: dict[tuple[str, int], object] = {}
-    flow_var: dict[tuple[str, str, int], object] = {}
-    route_use_var: dict[tuple[str, str], object] = {}
     supplier_order_var: dict[tuple[str, int], object] = {}
     supplier_arrivals_var: dict[tuple[str, int], object] = {}
     supplier_use_var: dict[tuple[str, int], object] = {}
-
-    for src, dst, _, _, _ in routes:
-        for t in range(horizon_len):
-            flow_var[(src, dst, t)] = solver.NumVar(0.0, flow_upper_bound, f"x_{sku_id_value}_{src}_{dst}_{t}")
-        if milp_config.enforce_route_fixed_costs:
-            route_use_var[(src, dst)] = solver.BoolVar(f"y_{sku_id_value}_{src}_{dst}")
-            solver.Add(
-                sum(flow_var[(src, dst, t)] for t in range(horizon_len))
-                <= flow_upper_bound * route_use_var[(src, dst)]
-            )
 
     for wh in warehouses:
         solver.Add(safety_stock_var[wh] >= reorder_point_var[wh])
@@ -1168,7 +875,6 @@ def _integrated_milp_rows_for_sku(
             production_var[(wh, t)] = solver.NumVar(0.0, production_cap[wh], f"prod_{sku_id_value}_{wh}_{t}")
             served_var[(wh, t)] = solver.NumVar(0.0, demand_map.get((wh, t), 0.0), f"served_{sku_id_value}_{wh}_{t}")
             unmet_var[(wh, t)] = solver.NumVar(0.0, demand_map.get((wh, t), 0.0), f"unmet_{sku_id_value}_{wh}_{t}")
-            arrivals_var[(wh, t)] = solver.NumVar(0.0, flow_upper_bound, f"arr_{sku_id_value}_{wh}_{t}")
             order_qty_var[(wh, t)] = solver.NumVar(0.0, flow_upper_bound, f"order_{sku_id_value}_{wh}_{t}")
             trigger_var[(wh, t)] = solver.BoolVar(f"trigger_{sku_id_value}_{wh}_{t}")
             supplier_order_var[(wh, t)] = solver.NumVar(0.0, flow_upper_bound, f"supp_order_{sku_id_value}_{wh}_{t}")
@@ -1182,28 +888,6 @@ def _integrated_milp_rows_for_sku(
 
             demand_value = demand_map.get((wh, t), 0.0)
             solver.Add(served_var[(wh, t)] + unmet_var[(wh, t)] == demand_value)
-
-            inbound_dispatch_terms = [
-                flow_var[(src, dst, t)]
-                for src, dst, _, _, _ in routes
-                if dst == wh and (src, dst, t) in flow_var
-            ]
-            outbound_dispatch_terms = [
-                flow_var[(src, dst, t)]
-                for src, dst, _, _, _ in routes
-                if src == wh and (src, dst, t) in flow_var
-            ]
-
-            incoming_arrival_terms = []
-            for src, dst, lead_days, _, _ in routes:
-                if dst != wh:
-                    continue
-                dispatch_t = t - lead_days
-                if dispatch_t < 0:
-                    continue
-                incoming_arrival_terms.append(flow_var[(src, dst, dispatch_t)])
-
-            solver.Add(arrivals_var[(wh, t)] == sum(incoming_arrival_terms))
             supplier_dispatch_t = t - supplier_lead_time[wh]
             if supplier_dispatch_t < 0:
                 solver.Add(supplier_arrivals_var[(wh, t)] == 0.0)
@@ -1213,16 +897,13 @@ def _integrated_milp_rows_for_sku(
                 )
             solver.Add(supplier_order_var[(wh, t)] <= flow_upper_bound * supplier_use_var[(wh, t)])
             solver.Add(
-                order_qty_var[(wh, t)] ==
-                sum(inbound_dispatch_terms) + supplier_order_var[(wh, t)]
+                order_qty_var[(wh, t)] == supplier_order_var[(wh, t)]
             )
             solver.Add(
                 inventory_var[(wh, t)] ==
                 prior_inventory_expr
                 + production_var[(wh, t)]
-                + arrivals_var[(wh, t)]
                 + supplier_arrivals_var[(wh, t)]
-                - sum(outbound_dispatch_terms)
                 - served_var[(wh, t)]
             )
 
@@ -1251,12 +932,6 @@ def _integrated_milp_rows_for_sku(
             objective.SetCoefficient(unmet_var[(wh, t)], service_penalty_coeff[wh])
             objective.SetCoefficient(supplier_order_var[(wh, t)], supplier_variable_cost[wh])
             objective.SetCoefficient(supplier_use_var[(wh, t)], float(cost_config.fixed_transfer_cost))
-
-    for src, dst, _, _, variable_cost in routes:
-        for t in range(horizon_len):
-            objective.SetCoefficient(flow_var[(src, dst, t)], variable_cost)
-        if milp_config.enforce_route_fixed_costs:
-            objective.SetCoefficient(route_use_var[(src, dst)], float(cost_config.fixed_transfer_cost))
     objective.SetMinimization()
 
     status = solver.Solve()
@@ -1270,14 +945,6 @@ def _integrated_milp_rows_for_sku(
             wall_time_ms=wall_time_ms,
         )
 
-    flow_totals: dict[tuple[str, str], float] = {(src, dst): 0.0 for src, dst, _, _, _ in routes}
-    for src, dst, _, _, _ in routes:
-        for t in range(horizon_len):
-            flow_totals[(src, dst)] += float(flow_var[(src, dst, t)].solution_value())
-    route_use_totals: dict[tuple[str, str], float] = {(src, dst): 0.0 for src, dst, _, _, _ in routes}
-    if milp_config.enforce_route_fixed_costs:
-        for src, dst, _, _, _ in routes:
-            route_use_totals[(src, dst)] = float(route_use_var[(src, dst)].solution_value())
     supplier_totals: dict[str, float] = {wh: 0.0 for wh in warehouses}
     supplier_use_totals: dict[str, float] = {wh: 0.0 for wh in warehouses}
     for wh in warehouses:
@@ -1304,43 +971,16 @@ def _integrated_milp_rows_for_sku(
             service_penalty_coeff[wh] * float(unmet_var[(wh, t)].solution_value())
             for t in range(horizon_len)
         )
-        redistribution_cost = 0.0
-        supplier_cost = (
+        replenishment_cost = (
             supplier_totals[wh] * supplier_variable_cost[wh]
             + supplier_use_totals[wh] * float(cost_config.fixed_transfer_cost)
         )
-        outbound_total = 0.0
-        inbound_total = 0.0
-        for src, dst, _, _, variable_cost in routes:
-            route_flow = flow_totals[(src, dst)]
-            if src == wh:
-                outbound_total += route_flow
-                redistribution_cost += route_flow * variable_cost
-                if milp_config.enforce_route_fixed_costs:
-                    redistribution_cost += route_use_totals[(src, dst)] * float(cost_config.fixed_transfer_cost)
-            if dst == wh:
-                inbound_total += route_flow
-        redistribution_cost += supplier_cost
 
         avg_production_rate = (
             sum(float(production_var[(wh, t)].solution_value()) for t in range(horizon_len))
             / max(float(horizon_len), 1.0)
         )
         total_unmet = sum(float(unmet_var[(wh, t)].solution_value()) for t in range(horizon_len))
-        avg_unmet = total_unmet / max(float(horizon_len), 1.0)
-
-        inbound_breakdown = [
-            (src, qty)
-            for (src, dst), qty in flow_totals.items()
-            if dst == wh and qty > 1e-9
-        ]
-        primary_source = pd.NA
-        source_lead_time = np.nan
-        source_distance = np.nan
-        if inbound_breakdown:
-            best_source, _ = sorted(inbound_breakdown, key=lambda item: item[1], reverse=True)[0]
-            primary_source = best_source
-            source_lead_time, source_distance, _ = route_lookup[(best_source, wh)]
 
         avg_production_history = _to_nonnegative_float(pair_row.get("avg_production_qty", 0.0), default=0.0)
         configured_capacity = _to_nonnegative_float(pair_row.get("production_rate_per_day", 0.0), default=0.0)
@@ -1384,11 +1024,7 @@ def _integrated_milp_rows_for_sku(
 
         avg_demand_qty = _to_nonnegative_float(pair_row.get("avg_demand_qty", 0.0), default=0.0)
         demand_std_qty = _to_nonnegative_float(pair_row.get("demand_std_qty", 0.0), default=0.0)
-        lead_time_days = (
-            float(source_lead_time)
-            if pd.notna(source_lead_time)
-            else _to_nonnegative_float(pair_row.get("inbound_lead_time_days_median", 1.0), default=1.0)
-        )
+        lead_time_days = _to_nonnegative_float(pair_row.get("inbound_lead_time_days_median", 1.0), default=1.0)
         recommended_implied_service_level = implied_cycle_service_level(
             avg_demand_qty=avg_demand_qty,
             demand_std_qty=demand_std_qty,
@@ -1412,7 +1048,7 @@ def _integrated_milp_rows_for_sku(
             True if target_service_level is None else realized_fill_rate >= float(target_service_level)
         )
 
-        recommended_total = holding_cost + service_cost + redistribution_cost
+        recommended_total = holding_cost + service_cost + replenishment_cost
         recommendations.append(
             {
                 "warehouse_id": warehouse_key_to_raw.get(wh, wh),
@@ -1438,23 +1074,15 @@ def _integrated_milp_rows_for_sku(
                 "expected_total_cost_proxy_improvement": float(baseline_total - recommended_total),
                 "recommended_service_cost": float(service_cost),
                 "recommended_holding_cost": float(holding_cost),
-                "recommended_redistribution_cost": float(redistribution_cost),
+                "recommended_redistribution_cost": float(replenishment_cost),
                 "recommended_warehouse_isolation_factor": isolation_factor[wh],
                 "production_posture": posture,
                 "recommended_production_rate_per_day": float(avg_production_rate),
                 "production_posture_reason": posture_reason,
                 "production_rate_per_day": float(production_cap[wh]),
-                "recommended_import_source_warehouse": primary_source,
-                "recommended_import_qty_per_day": float(inbound_total / max(float(horizon_len), 1.0)),
-                "recommended_export_qty_per_day": float(outbound_total / max(float(horizon_len), 1.0)),
                 "recommended_supplier_replenishment_qty_per_day": float(
                     supplier_totals[wh] / max(float(horizon_len), 1.0)
                 ),
-                "source_lead_time_days": float(source_lead_time) if pd.notna(source_lead_time) else np.nan,
-                "source_distance_km": float(source_distance) if pd.notna(source_distance) else np.nan,
-                "source_surplus_after_allocation": 0.0,
-                "uncovered_import_need_qty_per_day": float(avg_unmet),
-                "production_reduction_recommendation_qty_per_day": float(max(avg_production_history - avg_production_rate, 0.0)),
             }
         )
 
@@ -1464,7 +1092,6 @@ def _integrated_milp_rows_for_sku(
 def _solve_single_sku_integrated_policy(
     sku_panel: pd.DataFrame,
     sku_demand: pd.DataFrame,
-    route_df: pd.DataFrame,
     warehouse_distances: pd.DataFrame,
     cost_config: CostProxyConfig,
     milp_config: IntegratedMILPConfig,
@@ -1485,7 +1112,6 @@ def _solve_single_sku_integrated_policy(
         sku_recommendations, solver_status, solver_wall_time_ms = _integrated_milp_rows_for_sku(
             sku_panel=sku_panel.copy(),
             sku_demand=sku_demand.copy(),
-            route_df=route_df,
             cost_config=cost_config,
             milp_config=milp_config,
             target_service_level=target_service_level,
@@ -1500,7 +1126,7 @@ def _solve_single_sku_integrated_policy(
         sku_df["relaxed_solver_status"] = pd.NA
         sku_df["relaxed_solver_wall_time_ms"] = pd.NA
         sku_df["fallback_reason"] = pd.NA
-        return sku_df
+        return _drop_redistribution_recommendation_columns(sku_df)
     except RuntimeError as strict_error:
         relaxed_error_message: str | None = None
         strict_status_name, strict_wall_time_ms, strict_error_message = _status_payload(strict_error)
@@ -1511,7 +1137,6 @@ def _solve_single_sku_integrated_policy(
                 sku_recommendations, relaxed_status_name, relaxed_wall_time_ms = _integrated_milp_rows_for_sku(
                     sku_panel=sku_panel.copy(),
                     sku_demand=sku_demand.copy(),
-                    route_df=route_df,
                     cost_config=cost_config,
                     milp_config=milp_config,
                     target_service_level=None,
@@ -1528,7 +1153,7 @@ def _solve_single_sku_integrated_policy(
                 sku_df["fallback_reason"] = (
                     f"strict_service_level_status={strict_status_name}_relaxed_to_objective_penalty_only"
                 )
-                return sku_df
+                return _drop_redistribution_recommendation_columns(sku_df)
             except RuntimeError as relaxed_error:
                 relaxed_status_name, relaxed_wall_time_ms, relaxed_error_message = _status_payload(relaxed_error)
 
@@ -1555,13 +1180,12 @@ def _solve_single_sku_integrated_policy(
         fallback["relaxed_solver_status"] = relaxed_status_name if relaxed_status_name is not None else pd.NA
         fallback["relaxed_solver_wall_time_ms"] = relaxed_wall_time_ms if relaxed_wall_time_ms is not None else pd.NA
         fallback["fallback_reason"] = reason[:500]
-        return fallback
+        return _drop_redistribution_recommendation_columns(fallback)
 
 
 def _solve_single_sku_integrated_policy_worker(
     sku_panel: pd.DataFrame,
     sku_demand: pd.DataFrame,
-    route_df: pd.DataFrame,
     warehouse_distances: pd.DataFrame,
     cost_config: CostProxyConfig,
     milp_config: IntegratedMILPConfig,
@@ -1571,7 +1195,6 @@ def _solve_single_sku_integrated_policy_worker(
     return _solve_single_sku_integrated_policy(
         sku_panel=sku_panel,
         sku_demand=sku_demand,
-        route_df=route_df,
         warehouse_distances=warehouse_distances,
         cost_config=cost_config,
         milp_config=milp_config,
@@ -1590,7 +1213,9 @@ def recommend_policy_by_integrated_milp(
     n_jobs: int = 1,
 ) -> pd.DataFrame:
     """
-    Jointly optimize reorder point, safety stock, and redistribution flows with a single-objective MILP.
+    Optimize reorder point, safety stock, and production with a MILP that
+    models only local inventory, local production, unmet demand, and supplier
+    replenishment.
     """
     if cost_config is None:
         cost_config = CostProxyConfig()
@@ -1621,14 +1246,6 @@ def recommend_policy_by_integrated_milp(
         fallback["fallback_reason"] = "empty_demand_window_for_integrated_milp"
         return fallback
 
-    route_df = warehouse_distances.copy()
-    route_df["from_warehouse_id"] = route_df["from_warehouse_id"].astype(str)
-    route_df["to_warehouse_id"] = route_df["to_warehouse_id"].astype(str)
-    route_df["lead_time_days"] = pd.to_numeric(route_df["lead_time_days"], errors="coerce")
-    route_df["distance_km"] = pd.to_numeric(route_df["distance_km"], errors="coerce")
-    route_df = route_df.dropna(subset=["from_warehouse_id", "to_warehouse_id", "lead_time_days", "distance_km"])
-    route_df = route_df.loc[route_df["from_warehouse_id"] != route_df["to_warehouse_id"]].copy()
-
     sku_panels = [sku_panel.copy() for _, sku_panel in pair_level_panel.groupby("sku_id", dropna=False)]
     if not sku_panels:
         return pd.DataFrame()
@@ -1655,7 +1272,6 @@ def recommend_policy_by_integrated_milp(
                         _solve_single_sku_integrated_policy_worker,
                         sku_panels,
                         sku_demands,
-                        repeat(route_df),
                         repeat(warehouse_distances),
                         repeat(cost_config),
                         repeat(milp_config),
@@ -1668,7 +1284,6 @@ def recommend_policy_by_integrated_milp(
                 _solve_single_sku_integrated_policy(
                     sku_panel=sku_panel,
                     sku_demand=sku_demand,
-                    route_df=route_df,
                     warehouse_distances=warehouse_distances,
                     cost_config=cost_config,
                     milp_config=milp_config,
@@ -1682,7 +1297,6 @@ def recommend_policy_by_integrated_milp(
             _solve_single_sku_integrated_policy(
                 sku_panel=sku_panel,
                 sku_demand=sku_demand,
-                route_df=route_df,
                 warehouse_distances=warehouse_distances,
                 cost_config=cost_config,
                 milp_config=milp_config,
@@ -1695,4 +1309,6 @@ def recommend_policy_by_integrated_milp(
     if not all_recommendations:
         return pd.DataFrame()
     recommendations = pd.concat(all_recommendations, ignore_index=True)
-    return _ensure_posture_consistency(recommendations)
+    return _drop_redistribution_recommendation_columns(
+        _ensure_posture_consistency(recommendations)
+    )

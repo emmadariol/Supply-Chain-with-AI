@@ -401,8 +401,8 @@ def test_recommend_policy_by_cost_proxy_keeps_unique_redistribution_columns() ->
     )
 
     assert recommendations.columns.is_unique
-    assert "recommended_import_qty_per_day" in recommendations.columns
-    assert "recommended_export_qty_per_day" in recommendations.columns
+    assert "recommended_import_qty_per_day" not in recommendations.columns
+    assert "recommended_export_qty_per_day" not in recommendations.columns
 
 
 def test_recommend_policy_by_cost_proxy_uses_route_cost_for_primary_import_source_when_ortools_available() -> None:
@@ -499,11 +499,10 @@ def test_recommend_policy_by_cost_proxy_uses_route_cost_for_primary_import_sourc
         warehouse_distances=warehouse_distances,
     )
 
-    dest_row = recommendations.loc[recommendations["warehouse_id"] == "W01"].iloc[0]
-    assert dest_row["recommended_import_source_warehouse"] == "W03"
+    assert "recommended_import_source_warehouse" not in recommendations.columns
 
 
-def test_recommend_policy_by_integrated_milp_returns_joint_inventory_and_flow_decisions() -> None:
+def test_recommend_policy_by_integrated_milp_returns_inventory_and_solver_metadata() -> None:
     pytest.importorskip("ortools")
 
     pair_panel = pd.DataFrame(
@@ -599,18 +598,17 @@ def test_recommend_policy_by_integrated_milp_returns_joint_inventory_and_flow_de
     assert {
         "recommended_reorder_point_units",
         "recommended_safety_stock_units",
-        "recommended_import_qty_per_day",
         "solver_used",
         "fallback_reason",
     }.issubset(
         recommendations.columns
     )
+    assert "recommended_import_qty_per_day" not in recommendations.columns
+    assert "recommended_import_source_warehouse" not in recommendations.columns
     assert set(recommendations["solver_used"].astype(str).unique()) == {"integrated_milp"}
 
     w1 = recommendations.loc[recommendations["warehouse_id"] == "W01"].iloc[0]
     assert w1["recommended_safety_stock_units"] >= w1["recommended_reorder_point_units"]
-    assert w1["recommended_import_qty_per_day"] > 0.0
-    assert w1["recommended_import_source_warehouse"] == "W02"
 
 
 def test_recommend_policy_by_integrated_milp_uses_supplier_replenishment_for_strict_service() -> None:
@@ -671,7 +669,7 @@ def test_recommend_policy_by_integrated_milp_uses_supplier_replenishment_for_str
     assert pd.isna(row["fallback_reason"])
     assert row["meets_required_service_level"]
     assert row["recommended_supplier_replenishment_qty_per_day"] > 0.0
-    assert row["recommended_import_qty_per_day"] == 0.0
+    assert "recommended_import_qty_per_day" not in recommendations.columns
 
 
 def test_simulate_inventory_path_applies_policy_imports_after_lead_time() -> None:
@@ -1254,6 +1252,103 @@ def test_simulate_inventory_path_uses_observed_start_stock_and_network_outflows(
 
     assert sim_df.loc[0, "sim_shipped_to_network_qty"] == 4.0
     assert sim_df.loc[0, "sim_stock_qty"] == 8.0
+
+
+def test_simulate_inventory_path_applies_observed_received_qty_before_demand() -> None:
+    daily_demand = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 1,
+                "stock_qty": 0.0,
+                "demand_qty": 3.0,
+                "production_qty": 0.0,
+                "received_qty": 5.0,
+                "shipped_to_network_qty": 0.0,
+            }
+        ]
+    )
+    policy = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "initial_stock_units": 0.0,
+                "lead_time_days": 1,
+                "reorder_point_units": 0.0,
+                "safety_stock_units": 0.0,
+            }
+        ]
+    )
+
+    sim_df = simulate_inventory_path(daily_demand, policy)
+
+    assert sim_df.loc[0, "sim_observed_received_qty"] == 5.0
+    assert sim_df.loc[0, "sim_unmet_qty"] == 0.0
+    assert sim_df.loc[0, "sim_stock_qty"] == 2.0
+
+
+def test_simulate_inventory_path_preserves_historical_network_flows_for_multi_warehouse_skus() -> None:
+    daily_demand = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "day_index": 1,
+                "stock_qty": 10.0,
+                "demand_qty": 0.0,
+                "production_qty": 0.0,
+                "received_qty": 0.0,
+                "shipped_to_network_qty": 4.0,
+            },
+            {
+                "warehouse_id": "W02",
+                "sku_id": "A001",
+                "day_index": 1,
+                "stock_qty": 1.0,
+                "demand_qty": 0.0,
+                "production_qty": 0.0,
+                "received_qty": 3.0,
+                "shipped_to_network_qty": 0.0,
+            },
+        ]
+    )
+    policy = pd.DataFrame(
+        [
+            {
+                "warehouse_id": "W01",
+                "sku_id": "A001",
+                "initial_stock_units": 10.0,
+                "lead_time_days": 1,
+                "reorder_point_units": 0.0,
+                "safety_stock_units": 0.0,
+            },
+            {
+                "warehouse_id": "W02",
+                "sku_id": "A001",
+                "initial_stock_units": 1.0,
+                "lead_time_days": 1,
+                "reorder_point_units": 0.0,
+                "safety_stock_units": 0.0,
+            },
+        ]
+    )
+
+    sim_df = simulate_inventory_path(daily_demand, policy).sort_values(["warehouse_id", "day_index"]).reset_index(drop=True)
+
+    w1 = sim_df.loc[sim_df["warehouse_id"] == "W01"].iloc[0]
+    w2 = sim_df.loc[sim_df["warehouse_id"] == "W02"].iloc[0]
+
+    assert w1["sim_observed_shipped_to_network_qty"] == 4.0
+    assert w1["sim_shipped_to_network_qty"] == 4.0
+    assert w1["sim_stock_qty"] == 6.0
+    assert w2["sim_observed_received_qty"] == 3.0
+    assert w2["sim_stock_qty"] == 4.0
+
+    summary = summarize_policy_simulation(sim_df, daily_demand)
+    w2_summary = summary.loc[summary["warehouse_id"] == "W02"].iloc[0]
+    assert w2_summary["simulated_total_observed_receipts"] == 3.0
 
 
 def test_simulate_inventory_path_rounds_fractional_policy_flows_to_integers() -> None:

@@ -65,7 +65,7 @@ def test_recommend_policy_by_integrated_milp_uses_supplier_replenishment_for_str
     assert pd.isna(row["fallback_reason"])
     assert row["meets_required_service_level"]
     assert row["recommended_supplier_replenishment_qty_per_day"] > 0.0
-    assert row["recommended_import_qty_per_day"] == 0.0
+    assert "recommended_import_qty_per_day" not in recommendations.columns
 
 
 def test_solve_single_sku_integrated_policy_records_exact_strict_and_relaxed_statuses(monkeypatch) -> None:
@@ -91,7 +91,6 @@ def test_solve_single_sku_integrated_policy_records_exact_strict_and_relaxed_sta
     result = policy_adaptive_module._solve_single_sku_integrated_policy(
         sku_panel=pd.DataFrame([{"warehouse_id": "W01", "sku_id": "A001"}]),
         sku_demand=pd.DataFrame([{"warehouse_id": "W01", "sku_id": "A001", "day_index": 1, "demand_qty": 1.0}]),
-        route_df=pd.DataFrame(),
         warehouse_distances=pd.DataFrame(),
         cost_config=CostProxyConfig(),
         milp_config=IntegratedMILPConfig(),
