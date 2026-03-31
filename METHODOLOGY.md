@@ -61,6 +61,30 @@ Replay is important because a policy can look attractive in the proxy objective 
 
 This replay step is the main guardrail of the project.
 
+## Monte Carlo Uncertainty Validation
+
+In addition to historical replay, the app includes a Monte Carlo module to stress-test deployed inventory policies under demand uncertainty.
+
+The Monte Carlo simulation operates at pair level (one warehouse-product policy at a time) and evaluates the currently deployed controls:
+
+- reorder point
+- safety stock
+- production rate
+
+For each simulation run, demand is sampled over the horizon and inventory is evolved day by day with deterministic lead time, optional local production, and reorder logic aligned with the deployed policy.
+
+The module reports risk and service outcomes such as:
+
+- horizon stockout probability
+- expected fill rate
+- expected unmet quantity
+- expected total demand
+- average replenishment orders
+
+To make uncertainty explicit, the simulation also reports 95% confidence intervals (CI95) for the main aggregate metrics.
+
+This produces a practical uncertainty check before interpreting a recommendation as robust.
+
 ## Deployment Logic
 
 The system distinguishes between:
@@ -122,6 +146,13 @@ It is strongest as a structured way to:
 - reject risky ones before deployment
 
 The outputs should therefore be read as operational recommendations supported by optimization and replay, rather than as unquestionable prescriptions.
+
+Monte Carlo results should be interpreted with the same scope discipline:
+
+- they are pair-level uncertainty validation
+- they are not a full network stochastic MILP re-optimization
+
+In other words, the simulation quantifies robustness of deployed pair policies under uncertain demand, but it does not jointly re-optimize cross-warehouse network flows under uncertainty.
 
 In the current version, some elements are intentionally outside scope or not enforced directly:
 
