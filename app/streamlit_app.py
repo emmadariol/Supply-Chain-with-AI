@@ -14,10 +14,12 @@ import streamlit as st
 # --- SYSTEM PATH SETUP ---
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_TABLE_DIR = PROJECT_ROOT / "outputs" / "tables"
+OUTPUT_OPTIMIZATION_DIR = PROJECT_ROOT / "outputs" / "optimization"
 SAVED_DAILY_DEMAND_PATH = OUTPUT_TABLE_DIR / "daily_demand_clean.parquet"
 SAVED_PAIR_PANEL_PATH = OUTPUT_TABLE_DIR / "pair_level_panel.parquet"
 SAVED_DEPLOYED_RECS_PATH = OUTPUT_TABLE_DIR / "integrated_milp_deployed_recommendations.parquet"
 SAVED_SELECTED_CONFIG_PATH = OUTPUT_TABLE_DIR / "integrated_milp_selected_config.json"
+NEW_SOURCING_RECOMMENDATION_PATH = OUTPUT_OPTIMIZATION_DIR / "new_sourcing_recommendation.csv"
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
@@ -172,6 +174,11 @@ def load_saved_selected_policy_config() -> dict[str, float]:
         if isinstance(loaded, dict):
             config.update(loaded)
     return config
+
+
+@st.cache_data
+def load_sourcing_recommendations() -> pd.DataFrame:
+    return pd.read_csv(NEW_SOURCING_RECOMMENDATION_PATH)
 
 
 @st.cache_data
@@ -1116,8 +1123,38 @@ with sim_c2:
 
 st.divider()
 
-# SECTION 4: MONTE CARLO RISK & SCENARIO ANALYSIS
-st.subheader("4. Quantifying Uncertainty: Stress Test & Confidence Intervals")
+# SECTION 4: SOURCING RECOMMENDATIONS
+st.subheader("4. Sourcing Recommendation by Warehouse-Product")
+st.caption("Using the warehouse and SKU selected in the left sidebar, this section shows the sourcing recommendation exactly as stored in the optimization CSV.")
+
+if not NEW_SOURCING_RECOMMENDATION_PATH.exists():
+    st.warning(f"Sourcing recommendation file not found: {NEW_SOURCING_RECOMMENDATION_PATH}")
+else:
+    sourcing_df = load_sourcing_recommendations()
+    required_cols = {"warehouse_id", "sku_id", "sourcing_recommendation"}
+    if not required_cols.issubset(set(sourcing_df.columns)):
+        st.error(
+            "Sourcing recommendation file is missing required columns: "
+            f"{', '.join(sorted(required_cols))}"
+        )
+    else:
+        selected_sourcing_rows = sourcing_df.loc[
+            (sourcing_df["warehouse_id"].astype(str) == str(sel_wh))
+            & (sourcing_df["sku_id"].astype(str) == str(sel_sku))
+        ].copy()
+
+        if selected_sourcing_rows.empty:
+            st.warning(
+                f"No sourcing recommendation found for the selected pair: {sel_wh} / {sel_sku}."
+            )
+        else:
+            recommendation_text = str(selected_sourcing_rows.iloc[0]["sourcing_recommendation"])
+            st.success(f"Recommended sourcing strategy: {recommendation_text}")
+
+st.divider()
+
+# SECTION 5: MONTE CARLO RISK & SCENARIO ANALYSIS
+st.subheader("5. Quantifying Uncertainty: Stress Test & Confidence Intervals")
 st.caption("Monte Carlo simulation over 1000 paths to quantify stockout risk and visualize inventory confidence intervals.")
 
 mc_c1, mc_c2 = st.columns([1, 3])
