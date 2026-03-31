@@ -94,9 +94,11 @@ def _simulate_inventory_sku_network(sku_df: pd.DataFrame) -> list[dict[str, obje
     """
     Replay one SKU across all warehouses with conserved inter-warehouse transfers.
 
-    Network transfers are only executed when a destination requests policy import,
-    and each dispatched unit is subtracted from a source warehouse and scheduled to
-    arrive at a destination after lead time.
+    Historical ``received_qty`` / ``shipped_to_network_qty`` are treated as
+    fixed exogenous flows from the dataset. Additional network transfers are
+    executed only when a destination requests policy import, and each dispatched
+    unit is subtracted from a source warehouse and scheduled to arrive at a
+    destination after lead time.
     """
     sku_df = sku_df.sort_values(["warehouse_id", "day_index"]).copy()
     sku_id = sku_df["sku_id"].iloc[0]
@@ -150,6 +152,7 @@ def _simulate_inventory_sku_network(sku_df: pd.DataFrame) -> list[dict[str, obje
             wh: {
                 "inbound_arrivals_qty": 0.0,
                 "policy_import_arrivals_qty": 0.0,
+                "observed_received_qty": 0.0,
                 "production_qty": 0.0,
                 "demand": 0.0,
                 "actual_sales": 0.0,
@@ -157,6 +160,7 @@ def _simulate_inventory_sku_network(sku_df: pd.DataFrame) -> list[dict[str, obje
                 "order_qty": 0.0,
                 "policy_import_request_qty": 0.0,
                 "policy_import_qty": 0.0,
+                "observed_shipped_to_network_qty": 0.0,
                 "shipped_to_network_qty": 0.0,
             }
             for wh in warehouse_ids
@@ -169,7 +173,12 @@ def _simulate_inventory_sku_network(sku_df: pd.DataFrame) -> list[dict[str, obje
 
             inbound_arrivals_qty = _collect_due_arrivals(pending_supplier_shipments[wh_id], day)
             policy_import_arrivals_qty = _collect_due_arrivals(pending_policy_imports[wh_id], day)
-            inventory_by_wh[wh_id] += inbound_arrivals_qty + policy_import_arrivals_qty
+            observed_received_qty = (
+                _round_nonnegative_units(_row_value_with_suffixes(row, "received_qty", pd.NA))
+                if row is not None
+                else 0
+            )
+            inventory_by_wh[wh_id] += inbound_arrivals_qty + policy_import_arrivals_qty + observed_received_qty
 
             if row is not None and pd.notna(_row_value_with_suffixes(row, "recommended_production_rate_per_day", pd.NA)):
                 production_qty = _round_nonnegative_units(_row_value_with_suffixes(row, "recommended_production_rate_per_day", pd.NA))
@@ -188,28 +197,36 @@ def _simulate_inventory_sku_network(sku_df: pd.DataFrame) -> list[dict[str, obje
 
             day_metrics[wh_id]["inbound_arrivals_qty"] = inbound_arrivals_qty
             day_metrics[wh_id]["policy_import_arrivals_qty"] = policy_import_arrivals_qty
+            day_metrics[wh_id]["observed_received_qty"] = float(observed_received_qty)
             day_metrics[wh_id]["production_qty"] = float(production_qty)
             day_metrics[wh_id]["demand"] = demand_qty
             day_metrics[wh_id]["actual_sales"] = actual_sales
             day_metrics[wh_id]["unmet"] = unmet
 
+            observed_shipped_to_network_qty = (
+                _round_nonnegative_units(_row_value_with_suffixes(row, "shipped_to_network_qty", pd.NA))
+                if row is not None
+                else 0
+            )
+            observed_shipped_to_network_qty = min(
+                observed_shipped_to_network_qty,
+                _round_nonnegative_units(inventory_by_wh[wh_id]),
+            )
+            inventory_by_wh[wh_id] = max(inventory_by_wh[wh_id] - observed_shipped_to_network_qty, 0.0)
+            day_metrics[wh_id]["observed_shipped_to_network_qty"] = float(observed_shipped_to_network_qty)
+            day_metrics[wh_id]["shipped_to_network_qty"] = float(observed_shipped_to_network_qty)
+
             # Preserve the historical single-warehouse replay semantics for
-            # local outbound flows. Multi-warehouse SKUs use the conserved
-            # network transfer allocator below instead.
-            if single_warehouse_mode:
-                if row is not None and pd.notna(_row_value_with_suffixes(row, "recommended_export_qty_per_day", pd.NA)):
-                    shipped_to_network_qty = _round_nonnegative_units(
-                        _row_value_with_suffixes(row, "recommended_export_qty_per_day", pd.NA)
-                    )
-                elif row is not None:
-                    shipped_to_network_qty = _round_nonnegative_units(
-                        _row_value_with_suffixes(row, "shipped_to_network_qty", pd.NA)
-                    )
-                else:
-                    shipped_to_network_qty = 0
-                shipped_to_network_qty = min(shipped_to_network_qty, _round_nonnegative_units(inventory_by_wh[wh_id]))
-                inventory_by_wh[wh_id] = max(inventory_by_wh[wh_id] - shipped_to_network_qty, 0.0)
-                day_metrics[wh_id]["shipped_to_network_qty"] = float(shipped_to_network_qty)
+            # additional local outbound policy controls when they are supplied.
+            if single_warehouse_mode and row is not None and pd.notna(
+                _row_value_with_suffixes(row, "recommended_export_qty_per_day", pd.NA)
+            ):
+                policy_export_qty = _round_nonnegative_units(
+                    _row_value_with_suffixes(row, "recommended_export_qty_per_day", pd.NA)
+                )
+                policy_export_qty = min(policy_export_qty, _round_nonnegative_units(inventory_by_wh[wh_id]))
+                inventory_by_wh[wh_id] = max(inventory_by_wh[wh_id] - policy_export_qty, 0.0)
+                day_metrics[wh_id]["shipped_to_network_qty"] += float(policy_export_qty)
 
             # Compute replenishment request after demand and outbound flows.
             has_pending_local = bool(pending_supplier_shipments[wh_id]) or bool(pending_policy_imports[wh_id])
@@ -261,6 +278,8 @@ def _simulate_inventory_sku_network(sku_df: pd.DataFrame) -> list[dict[str, obje
                         "sim_shipped_to_network_qty": float(day_metrics[wh_id]["shipped_to_network_qty"]),
                         "sim_policy_import_qty": float(day_metrics[wh_id]["policy_import_qty"]),
                         "sim_policy_import_arrivals_qty": float(day_metrics[wh_id]["policy_import_arrivals_qty"]),
+                        "sim_observed_received_qty": float(day_metrics[wh_id]["observed_received_qty"]),
+                        "sim_observed_shipped_to_network_qty": float(day_metrics[wh_id]["observed_shipped_to_network_qty"]),
                         "sim_inbound_arrivals_qty": float(day_metrics[wh_id]["inbound_arrivals_qty"]),
                         "sim_order_qty": float(day_metrics[wh_id]["order_qty"]),
                     }
@@ -343,6 +362,8 @@ def _simulate_inventory_sku_network(sku_df: pd.DataFrame) -> list[dict[str, obje
                     "sim_shipped_to_network_qty": float(day_metrics[wh_id]["shipped_to_network_qty"]),
                     "sim_policy_import_qty": float(day_metrics[wh_id]["policy_import_qty"]),
                     "sim_policy_import_arrivals_qty": float(day_metrics[wh_id]["policy_import_arrivals_qty"]),
+                    "sim_observed_received_qty": float(day_metrics[wh_id]["observed_received_qty"]),
+                    "sim_observed_shipped_to_network_qty": float(day_metrics[wh_id]["observed_shipped_to_network_qty"]),
                     "sim_inbound_arrivals_qty": float(day_metrics[wh_id]["inbound_arrivals_qty"]),
                     "sim_order_qty": float(day_metrics[wh_id]["order_qty"]),
                 }
@@ -382,14 +403,10 @@ def simulate_inventory_path(
     daily_demand: pd.DataFrame,
     policy: pd.DataFrame,
     n_jobs: int = 1,
-    conserve_network_flows: bool = True,
 ) -> pd.DataFrame:
     """
     Day-by-day replay for inventory charts using strict network-level
     inter-warehouse flow conservation across all warehouses of each SKU.
-
-    ``conserve_network_flows`` is kept for backward compatibility and is ignored:
-    replay always runs in network-conserving mode.
     """
     df = daily_demand.merge(policy, on=["warehouse_id", "sku_id"], how="left")
     df = df.sort_values(["warehouse_id", "sku_id", "day_index"])
@@ -504,6 +521,8 @@ def summarize_policy_simulation(
             simulated_unmet_qty=("sim_unmet_qty", "sum"),
             simulated_avg_inventory=("sim_stock_qty", "mean"),
             simulated_total_import_arrivals=("sim_policy_import_arrivals_qty", "sum"),
+            simulated_total_observed_receipts=("sim_observed_received_qty", "sum"),
+            simulated_total_network_shipments=("sim_shipped_to_network_qty", "sum"),
             simulated_total_replenishment_arrivals=("sim_inbound_arrivals_qty", "sum"),
         )
         .reset_index()
@@ -514,6 +533,8 @@ def summarize_policy_simulation(
     summary["simulated_unmet_qty"] = summary["simulated_unmet_qty"].fillna(0.0)
     summary["simulated_avg_inventory"] = summary["simulated_avg_inventory"].fillna(0.0)
     summary["simulated_total_import_arrivals"] = summary["simulated_total_import_arrivals"].fillna(0.0)
+    summary["simulated_total_observed_receipts"] = summary["simulated_total_observed_receipts"].fillna(0.0)
+    summary["simulated_total_network_shipments"] = summary["simulated_total_network_shipments"].fillna(0.0)
     summary["simulated_total_replenishment_arrivals"] = summary["simulated_total_replenishment_arrivals"].fillna(0.0)
     summary["simulated_fill_rate"] = 1.0 - (
         summary["simulated_unmet_qty"] / summary["total_demand_qty"].where(summary["total_demand_qty"] > 0, 1.0)
@@ -529,7 +550,6 @@ def compare_policy_backtests(
     baseline_policy: pd.DataFrame,
     recommended_policy: pd.DataFrame,
     n_jobs: int = 1,
-    conserve_network_flows: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Replay baseline and recommended policies and return:
@@ -537,19 +557,16 @@ def compare_policy_backtests(
     - recommended simulation path
     - pair-level comparison table
     ``n_jobs`` is forwarded to replay execution.
-    ``conserve_network_flows`` is kept for backward compatibility and ignored.
     """
     baseline_sim = simulate_inventory_path(
         daily_demand,
         baseline_policy,
         n_jobs=n_jobs,
-        conserve_network_flows=conserve_network_flows,
     )
     recommended_sim = simulate_inventory_path(
         daily_demand,
         recommended_policy,
         n_jobs=n_jobs,
-        conserve_network_flows=conserve_network_flows,
     )
 
     baseline_summary = summarize_policy_simulation(baseline_sim, daily_demand).rename(
@@ -601,19 +618,16 @@ def compare_policy_to_baseline_summary(
     baseline_summary: pd.DataFrame,
     recommended_policy: pd.DataFrame,
     n_jobs: int = 1,
-    conserve_network_flows: bool = True,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """
     Replay only the recommended policy and compare it against a precomputed
     baseline summary. This avoids rerunning the baseline simulation repeatedly
     during parameter calibration. ``n_jobs`` is forwarded to replay execution.
-    ``conserve_network_flows`` is kept for backward compatibility and ignored.
     """
     recommended_sim = simulate_inventory_path(
         daily_demand,
         recommended_policy,
         n_jobs=n_jobs,
-        conserve_network_flows=conserve_network_flows,
     )
     recommended_summary = summarize_policy_simulation(recommended_sim, daily_demand).rename(
         columns={
