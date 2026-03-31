@@ -50,7 +50,10 @@ DEFAULT_PRECOMPUTED_MILP_CONFIG = {
 }
 
 # --- PROJECT IMPORTS ---
-from src.metrics import CostProxyConfig, run_monte_carlo_simulation
+from src.metrics import (
+    CostProxyConfig,
+    run_inventory_monte_carlo,
+)
 from src.backtest import (
     apply_replay_acceptance_filter,
     build_policy_frame_from_panel,
@@ -503,13 +506,137 @@ def plot_actual_history(
     )
     return fig
 
-def display_savings_dashboard(selected_row: pd.Series):
+
+def _latest_observed_inventory(pair_history: pd.DataFrame, fallback: float) -> float:
+    for stock_col in ["stock_qty_plot", "stock_qty"]:
+        if stock_col in pair_history.columns:
+            stock_series = pd.to_numeric(pair_history[stock_col], errors="coerce").dropna()
+            if not stock_series.empty:
+                return max(float(stock_series.iloc[-1]), 0.0)
+    return max(float(fallback), 0.0)
+
+
+def _build_future_axis(pair_history: pd.DataFrame, horizon_days: int) -> tuple[list[object], str]:
+    if "date" in pair_history.columns:
+        history_dates = pd.to_datetime(pair_history["date"], errors="coerce").dropna()
+        if not history_dates.empty:
+            future_dates = pd.date_range(
+                start=history_dates.iloc[-1] + pd.Timedelta(days=1),
+                periods=horizon_days,
+                freq="D",
+            )
+            return future_dates.to_pydatetime().tolist(), "Future Date"
+    return list(range(1, horizon_days + 1)), "Days Ahead"
+
+
+@st.cache_data(show_spinner=False)
+def compute_monte_carlo_forecast(
+    *,
+    demand_history: tuple[float, ...],
+    avg_demand: float,
+    std_dev: float,
+    reorder_point_units: float,
+    safety_stock_units: float,
+    lead_time_days: float,
+    horizon_days: int,
+    iterations: int,
+    random_seed: int,
+    sampling_method: str,
+    block_size: int,
+    starting_inventory: float,
+    production_rate_per_day: float,
+    demand_multiplier: float,
+) -> dict[str, object]:
+    history = np.asarray(demand_history, dtype=float) * max(float(demand_multiplier), 0.0)
+    return run_inventory_monte_carlo(
+        avg_demand=avg_demand * max(float(demand_multiplier), 0.0),
+        std_dev=std_dev * max(float(demand_multiplier), 0.0),
+        r_point=reorder_point_units,
+        s_stock=safety_stock_units,
+        lead_time_days=lead_time_days,
+        horizon_days=horizon_days,
+        iterations=iterations,
+        random_seed=random_seed,
+        demand_history=history,
+        sampling_method=sampling_method,
+        block_size=block_size,
+        starting_inventory=starting_inventory,
+        production_rate_per_day=production_rate_per_day,
+    )
+
+
+def plot_monte_carlo_inventory_forecast(
+    daily_summary: pd.DataFrame,
+    x_axis: list[object],
+    *,
+    reorder_point_units: float,
+    title: str,
+) -> go.Figure:
+    fig = go.Figure()
+
+    fig.add_trace(
+        go.Scatter(
+            x=x_axis,
+            y=daily_summary["inventory_p90"],
+            mode="lines",
+            line=dict(width=0),
+            showlegend=False,
+            hoverinfo="skip",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x_axis,
+            y=daily_summary["inventory_p10"],
+            mode="lines",
+            line=dict(width=0),
+            fill="tonexty",
+            fillcolor="rgba(0, 204, 150, 0.20)",
+            name="80% interval",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=x_axis,
+            y=daily_summary["inventory_p50"],
+            mode="lines",
+            line=dict(color="#00CC96", width=3),
+            name="Median inventory",
+        )
+    )
+
+    fig.add_hline(
+        y=reorder_point_units,
+        line_dash="dash",
+        line_color="#FF7F0E",
+        annotation_text=f"ROP {reorder_point_units:.0f}",
+    )
+    fig.update_layout(
+        title=title,
+        height=380,
+        margin=dict(l=10, r=10, t=50, b=10),
+        yaxis_title="Inventory Units",
+        hovermode="x unified",
+        legend=dict(orientation="h", y=1.12),
+    )
+    return fig
+
+def display_savings_dashboard(
+    selected_row: pd.Series,
+    *,
+    deployed_cost_override: float | None = None,
+    deployed_cost_label: str = "Deployed Estimated Cost (€)",
+):
     """Summarizes the main before/after impact."""
     st.subheader("1. Overall Impact")
     
     b_cost = _row_float(selected_row, "baseline_total_cost_proxy", 0.0)
-    r_cost = _row_float(selected_row, "recommended_total_cost_proxy", 0.0)
-    cost_delta_pct = ((r_cost - b_cost) / b_cost) * 100 if b_cost > 0 else 0.0
+    deployed_cost = (
+        float(deployed_cost_override)
+        if deployed_cost_override is not None
+        else _row_float(selected_row, "recommended_total_cost_proxy", 0.0)
+    )
+    cost_delta_pct = ((deployed_cost - b_cost) / b_cost) * 100 if b_cost > 0 else 0.0
 
     c1, c2 = st.columns(2)
     c1.metric(
@@ -518,8 +645,8 @@ def display_savings_dashboard(selected_row: pd.Series):
         help="Model objective cost proxy used by the optimization layer (not replay-realized cost).",
     )
     c2.metric(
-        "Deployed Estimated Cost (€)",
-        f"€{r_cost:,.0f}",
+        deployed_cost_label,
+        f"€{deployed_cost:,.0f}",
         delta=f"{cost_delta_pct:+.1f}%",
         delta_color="inverse",
         help="Model objective cost proxy used by optimization (based on MILP horizon), not the replay trajectory.",
@@ -934,6 +1061,31 @@ active_row = selected_row.copy()
 keep_baseline_policy = str(_row_scalar(active_row, "deployment_status", "accepted")) == "baseline_retained"
 deployed_sim = base_sim if keep_baseline_policy else rec_sim
 deployed_k = bk if keep_baseline_policy else rk
+deployed_rop = (
+    _row_float(active_row, "reorder_point_units", 0.0)
+    if keep_baseline_policy
+    else _row_float(active_row, "recommended_reorder_point_units", 0.0)
+)
+deployed_ss = (
+    _row_float(active_row, "safety_stock_units", 0.0)
+    if keep_baseline_policy
+    else _row_float(active_row, "recommended_safety_stock_units", 0.0)
+)
+deployed_prod_rate = (
+    _row_float(active_row, "avg_production_qty", 0.0)
+    if keep_baseline_policy
+    else _row_float(
+        active_row,
+        "recommended_production_rate_per_day",
+        _row_float(active_row, "avg_production_qty", 0.0),
+    )
+)
+deployed_policy_label = "Baseline retained policy" if keep_baseline_policy else "Recommended deployed policy"
+deployed_proxy_cost = (
+    _row_float(active_row, "baseline_total_cost_proxy", 0.0)
+    if keep_baseline_policy
+    else _row_float(active_row, "recommended_total_cost_proxy", 0.0)
+)
 delta_stockout_days = deployed_k["stockout_days"] - bk["stockout_days"]
 delta_unmet_qty = deployed_k["total_unmet_qty"] - bk["total_unmet_qty"]
 delta_fill_rate = deployed_k["fill_rate"] - bk["fill_rate"]
@@ -978,7 +1130,11 @@ if keep_baseline_policy:
     st.warning("Deployed policy fallback active: baseline retained because recommended replay underperformed service metrics.")
 
 # SECTION 1: IMPACT & COSTS
-display_savings_dashboard(active_row)
+display_savings_dashboard(
+    active_row,
+    deployed_cost_override=deployed_proxy_cost,
+    deployed_cost_label=f"{deployed_policy_label} Cost (€)",
+)
 st.plotly_chart(
     plot_cost_breakdown(
         active_row,
@@ -1082,9 +1238,9 @@ with sim_c2:
         plot_inventory_replay(
             deployed_sim,
             pair_history,
-            _row_float(active_row, "recommended_reorder_point_units", 0.0),
-            _row_float(active_row, "recommended_safety_stock_units", 0.0),
-            "Deployed Policy Replay (Simulated)",
+            deployed_rop,
+            deployed_ss,
+            f"{deployed_policy_label} Replay",
         ),
         width="stretch",
     )
@@ -1123,75 +1279,100 @@ st.divider()
 
 # SECTION 5: MONTE CARLO RISK & SCENARIO ANALYSIS
 st.subheader("5. Quantifying Uncertainty: Stress Test & Confidence Intervals")
-st.caption("Monte Carlo simulation over 1000 paths to quantify stockout risk and visualize inventory confidence intervals.")
+st.caption(
+    "Monte Carlo forecast of future inventory uncertainty for the displayed deployed policy."
+)
+
+mc_history = pd.to_numeric(pair_history["demand_qty"], errors="coerce").dropna().clip(lower=0.0)
+mc_history_values = mc_history.to_numpy(dtype=float)
+mc_history_days = int(mc_history.size)
+mc_history_mean = float(mc_history.mean()) if mc_history_days > 0 else _row_float(active_row, "avg_demand_qty", 0.0)
+mc_history_std = float(mc_history.std(ddof=0)) if mc_history_days > 1 else 0.0
+mc_start_inventory = _latest_observed_inventory(pair_history, deployed_ss)
+selected_sampling_method = "bootstrap" if mc_history_days > 0 else "normal"
+resolved_sampling_label = (
+    f"Historical bootstrap over {mc_history_days} days"
+    if selected_sampling_method == "bootstrap"
+    else "Normal approximation"
+)
 
 mc_c1, mc_c2 = st.columns([1, 3])
 
 with mc_c1:
-    mc_days = st.slider("Forecast Horizon (Days)", 7, 30, 14)
-    # Scenario analysis slider: -30% to +50% demand shock
-    demand_shock = st.slider("Demand Shock Scenario (%)", -30, 50, 0, step=5, help="Simulate a sudden increase/decrease in average demand.") / 100.0
-    
-    run_mc = st.button("Run Risk Assessment", type="primary", use_container_width=True)
+    st.markdown("**Inputs**")
+    mc_days = st.slider("Forecast Horizon (Days)", 7, 30, 21)
+    demand_shock = st.slider(
+        "Demand Shock Scenario (%)",
+        -30,
+        50,
+        0,
+        step=5,
+        help="Increase or decrease the sampled demand before simulating future stock.",
+    ) / 100.0
 
-if run_mc:
-    # Shock the demand parameters for scenario analysis
-    base_demand = _row_float(active_row, "avg_demand_qty", 0.0)
-    scenario_demand = base_demand * (1.0 + demand_shock)
-    scenario_std = _row_float(active_row, "demand_std_qty", 0.0) * (1.0 + demand_shock)
-
-    prob, paths = run_monte_carlo_simulation(
-        scenario_demand,
-        scenario_std,
-        _row_float(active_row, "recommended_reorder_point_units", 0.0),
-        _row_float(active_row, "recommended_safety_stock_units", 0.0),
-        _row_float(active_row, "inbound_lead_time_days_median", 1.0),
-        mc_days,
+    st.caption(
+        f"Start stock: {mc_start_inventory:.1f} units\n\n"
+        f"Lead time: {_row_float(active_row, 'inbound_lead_time_days_median', 1.0):.1f} days"
     )
-    
-    with mc_c1:
-        st.metric("Probability of Stockout", f"{prob:.2%}", delta=f"Demand Shock: {demand_shock*100:+.0f}%", delta_color="off")
-        if prob > 0.05:
-            st.warning("High risk detected. Consider increasing Safety Stock.")
-        else:
-            st.success("Risk within acceptable bounds.")
-            
-    with mc_c2:
-        # Confidence Intervals (10th, 50th, 90th percentile)
-        paths_array = np.array(paths)
-        p10 = np.percentile(paths_array, 10, axis=0)
-        p50 = np.percentile(paths_array, 50, axis=0) # Median
-        p90 = np.percentile(paths_array, 90, axis=0)
-        days_x = list(range(1, mc_days + 1))
 
-        fig_mc = go.Figure()
-        
+mc_result = compute_monte_carlo_forecast(
+    demand_history=tuple(float(v) for v in mc_history_values.tolist()),
+    avg_demand=mc_history_mean,
+    std_dev=mc_history_std,
+    reorder_point_units=deployed_rop,
+    safety_stock_units=deployed_ss,
+    lead_time_days=_row_float(active_row, "inbound_lead_time_days_median", 1.0),
+    horizon_days=mc_days,
+    iterations=1000,
+    random_seed=42,
+    sampling_method=selected_sampling_method,
+    block_size=1,
+    starting_inventory=mc_start_inventory,
+    production_rate_per_day=deployed_prod_rate,
+    demand_multiplier=(1.0 + demand_shock),
+)
 
-        # Upper bound P90 
-        fig_mc.add_trace(go.Scatter(
-            x=days_x, y=p90, mode='lines', line=dict(width=0), showlegend=False, hoverinfo='skip'
-        ))
-        # Lower bound P10 with fill to P90
-        fig_mc.add_trace(go.Scatter(
-            x=days_x, y=p10, mode='lines', line=dict(width=0),
-            fill='tonexty', fillcolor='rgba(0, 204, 150, 0.2)', 
-            name='80% Confidence Interval (P10-P90)'
-        ))
-        # Median trajectory P50
-        fig_mc.add_trace(go.Scatter(
-            x=days_x, y=p50, mode='lines', line=dict(color='#00CC96', width=3), 
-            name='Median Projected Inventory'
-        ))
+mc_summary = mc_result["daily_summary"]
+mc_x_axis, mc_x_title = _build_future_axis(pair_history, mc_days)
 
-        fig_mc.add_hline(y=0, line_dash="dash", line_color="#D62728", annotation_text="Stockout Line")
-        fig_mc.update_layout(
-            height=350, margin=dict(l=10, r=10, t=30, b=10),
-            xaxis_title="Days into Future",
-            yaxis_title="Simulated Inventory Level",
-            hovermode="x unified",
-            legend=dict(orientation="h", y=1.15)
-        )
-        st.plotly_chart(fig_mc, width="stretch")
+with mc_c2:
+    metric_cols = st.columns(3)
+    metric_cols[0].metric(
+        "Horizon Stockout Risk",
+        f"{mc_result['stockout_probability']:.1%}",
+        delta=f"Shock {demand_shock * 100:+.0f}%",
+        delta_color="off",
+        help="Probability that at least one stockout occurs anywhere in the simulated forecast horizon.",
+    )
+    metric_cols[1].metric(
+        "Expected Fill Rate",
+        f"{mc_result['fill_rate_mean']:.1%}",
+        help="Average simulated share of future demand served across all Monte Carlo paths.",
+    )
+    metric_cols[2].metric(
+        "Expected Unmet Qty",
+        f"{mc_result['expected_unmet_qty']:.1f}",
+        help="Average total unmet demand over the forecast horizon.",
+    )
+
+    st.caption(f"Demand model: {resolved_sampling_label}.")
+
+    if mc_result["stockout_probability"] >= 0.25:
+        st.error("High risk: the deployed policy frequently runs out of stock under simulated demand paths.")
+    elif mc_result["stockout_probability"] >= 0.10:
+        st.warning("Moderate risk: stockouts are plausible in this horizon. Review the safety stock and lead-time exposure.")
+    else:
+        st.success("Contained risk: the deployed policy absorbs most sampled demand paths in this horizon.")
+
+    inventory_fig = plot_monte_carlo_inventory_forecast(
+        mc_summary,
+        mc_x_axis,
+        reorder_point_units=deployed_rop,
+        title="Projected Inventory Uncertainty",
+    )
+    inventory_fig.update_xaxes(title_text=mc_x_title)
+    st.plotly_chart(inventory_fig, width="stretch")
+    st.caption("Green band = 80% interval. Green line = median projected inventory.")
 
 st.divider()
 

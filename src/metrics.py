@@ -261,6 +261,209 @@ def calculate_confidence_score(daily_demand: pd.DataFrame) -> tuple[float, str]:
     return 1.0, "HIGH"
 
 
+def _coerce_nonnegative_array(
+    values: pd.Series | np.ndarray | list[float] | None,
+) -> np.ndarray:
+    if values is None:
+        return np.array([], dtype=float)
+    numeric = pd.to_numeric(pd.Series(values), errors="coerce").dropna()
+    if numeric.empty:
+        return np.array([], dtype=float)
+    return numeric.clip(lower=0.0).to_numpy(dtype=float)
+
+
+def _build_bootstrap_demand_paths(
+    demand_history: np.ndarray,
+    *,
+    iterations: int,
+    horizon_days: int,
+    rng: np.random.Generator,
+    block_size: int,
+) -> np.ndarray:
+    if demand_history.size == 0:
+        return np.zeros((iterations, horizon_days), dtype=float)
+
+    effective_block_size = max(1, min(int(block_size), int(demand_history.size)))
+    if effective_block_size == 1:
+        sample_idx = rng.integers(0, demand_history.size, size=(iterations, horizon_days))
+        return demand_history[sample_idx]
+
+    blocks_needed = int(np.ceil(horizon_days / effective_block_size))
+    block_starts = rng.integers(0, demand_history.size, size=(iterations, blocks_needed))
+    offsets = np.arange(effective_block_size, dtype=int)
+    block_indices = (block_starts[..., None] + offsets) % demand_history.size
+    demand_paths = demand_history[block_indices].reshape(iterations, blocks_needed * effective_block_size)
+    return demand_paths[:, :horizon_days]
+
+
+def run_inventory_monte_carlo(
+    avg_demand: float,
+    std_dev: float,
+    r_point: float,
+    s_stock: float,
+    lead_time_days: float = 1.0,
+    horizon_days: int = 14,
+    iterations: int = 1000,
+    random_seed: int = 42,
+    demand_history: pd.Series | np.ndarray | list[float] | None = None,
+    sampling_method: str = "bootstrap",
+    block_size: int = 1,
+    starting_inventory: float | None = None,
+    production_rate_per_day: float = 0.0,
+) -> dict[str, object]:
+    """
+    Simulate future inventory paths under an ``(r, S)`` policy using NumPy.
+
+    Supported sampling methods:
+    - ``bootstrap``: sample historical daily demand with replacement
+    - ``block_bootstrap``: sample contiguous historical blocks with replacement
+    - ``normal``: sample from a Normal approximation
+    """
+    avg_demand = max(float(avg_demand), 0.0)
+    std_dev = max(float(std_dev), 0.0)
+    r_point = max(float(r_point), 0.0)
+    s_stock = max(float(s_stock), r_point)
+    lead_time_days = max(float(lead_time_days), 0.0)
+    horizon_days = max(int(horizon_days), 1)
+    iterations = max(int(iterations), 1)
+    block_size = max(int(block_size), 1)
+    starting_inventory = (
+        max(float(starting_inventory), 0.0)
+        if starting_inventory is not None
+        else float(s_stock)
+    )
+    production_rate_per_day = max(float(production_rate_per_day), 0.0)
+
+    requested_method = str(sampling_method or "bootstrap").strip().lower()
+    if requested_method not in {"bootstrap", "block_bootstrap", "normal"}:
+        raise ValueError(
+            "sampling_method must be one of 'bootstrap', 'block_bootstrap', or 'normal'"
+        )
+
+    history_values = _coerce_nonnegative_array(demand_history)
+    resolved_method = requested_method
+    if requested_method in {"bootstrap", "block_bootstrap"} and history_values.size == 0:
+        resolved_method = "normal"
+
+    if resolved_method == "normal" and history_values.size > 0 and avg_demand == 0.0 and std_dev == 0.0:
+        avg_demand = float(history_values.mean())
+        std_dev = float(history_values.std(ddof=0))
+
+    rng = np.random.default_rng(random_seed)
+    if resolved_method == "bootstrap":
+        demand_paths = _build_bootstrap_demand_paths(
+            history_values,
+            iterations=iterations,
+            horizon_days=horizon_days,
+            rng=rng,
+            block_size=1,
+        )
+    elif resolved_method == "block_bootstrap":
+        demand_paths = _build_bootstrap_demand_paths(
+            history_values,
+            iterations=iterations,
+            horizon_days=horizon_days,
+            rng=rng,
+            block_size=block_size,
+        )
+    elif avg_demand == 0.0 and std_dev == 0.0:
+        demand_paths = np.zeros((iterations, horizon_days), dtype=float)
+    else:
+        demand_paths = np.maximum(
+            rng.normal(avg_demand, std_dev, size=(iterations, horizon_days)),
+            0.0,
+        )
+
+    lead_time_steps = max(int(round(lead_time_days)), 0)
+    inventory = np.full(iterations, starting_inventory, dtype=float)
+    pending_arrival_day = np.full(iterations, -1, dtype=int)
+    pending_order_qty = np.zeros(iterations, dtype=float)
+    inventory_paths = np.zeros((iterations, horizon_days), dtype=float)
+    unmet_paths = np.zeros((iterations, horizon_days), dtype=float)
+    stockout_flags = np.zeros((iterations, horizon_days), dtype=bool)
+    order_flags = np.zeros((iterations, horizon_days), dtype=bool)
+
+    for day in range(horizon_days):
+        arrivals_mask = pending_arrival_day == day
+        if np.any(arrivals_mask):
+            inventory[arrivals_mask] += pending_order_qty[arrivals_mask]
+            pending_arrival_day[arrivals_mask] = -1
+            pending_order_qty[arrivals_mask] = 0.0
+
+        if production_rate_per_day > 0.0:
+            inventory += production_rate_per_day
+
+        daily_demand = demand_paths[:, day]
+        fulfilled_demand = np.minimum(inventory, daily_demand)
+        unmet_qty = daily_demand - fulfilled_demand
+        inventory -= fulfilled_demand
+
+        stockout_today = unmet_qty > 1e-9
+        unmet_paths[:, day] = unmet_qty
+        stockout_flags[:, day] = stockout_today
+
+        reorder_mask = (inventory <= r_point) & (pending_arrival_day < 0)
+        if np.any(reorder_mask):
+            order_qty = np.maximum(s_stock - inventory[reorder_mask], 0.0)
+            order_flags[reorder_mask, day] = order_qty > 0.0
+            if lead_time_steps <= 0:
+                inventory[reorder_mask] += order_qty
+            else:
+                pending_arrival_day[reorder_mask] = day + lead_time_steps
+                pending_order_qty[reorder_mask] = order_qty
+
+        inventory_paths[:, day] = np.maximum(inventory, 0.0)
+
+    total_demand_by_path = demand_paths.sum(axis=1)
+    total_unmet_by_path = unmet_paths.sum(axis=1)
+    fill_rate_by_path = np.where(
+        total_demand_by_path > 0,
+        1.0 - (total_unmet_by_path / total_demand_by_path),
+        1.0,
+    )
+    path_stockout = stockout_flags.any(axis=1)
+    cumulative_stockout = np.maximum.accumulate(stockout_flags, axis=1)
+
+    daily_summary = pd.DataFrame(
+        {
+            "day_number": np.arange(1, horizon_days + 1, dtype=int),
+            "inventory_p05": np.percentile(inventory_paths, 5, axis=0),
+            "inventory_p10": np.percentile(inventory_paths, 10, axis=0),
+            "inventory_p50": np.percentile(inventory_paths, 50, axis=0),
+            "inventory_p90": np.percentile(inventory_paths, 90, axis=0),
+            "inventory_p95": np.percentile(inventory_paths, 95, axis=0),
+            "inventory_mean": inventory_paths.mean(axis=0),
+            "demand_p50": np.percentile(demand_paths, 50, axis=0),
+            "daily_stockout_probability": stockout_flags.mean(axis=0),
+            "cumulative_stockout_probability": cumulative_stockout.mean(axis=0),
+            "expected_daily_unmet_qty": unmet_paths.mean(axis=0),
+        }
+    )
+
+    return {
+        "stockout_probability": float(path_stockout.mean()),
+        "fill_rate_mean": float(fill_rate_by_path.mean()),
+        "expected_unmet_qty": float(total_unmet_by_path.mean()),
+        "expected_total_demand": float(total_demand_by_path.mean()),
+        "average_replenishment_orders": float(order_flags.sum(axis=1).mean()),
+        "terminal_inventory_median": float(np.percentile(inventory_paths[:, -1], 50)),
+        "terminal_inventory_p10": float(np.percentile(inventory_paths[:, -1], 10)),
+        "terminal_inventory_p90": float(np.percentile(inventory_paths[:, -1], 90)),
+        "peak_daily_stockout_probability": float(daily_summary["daily_stockout_probability"].max()),
+        "peak_daily_stockout_day": int(daily_summary["daily_stockout_probability"].idxmax() + 1),
+        "inventory_paths": inventory_paths,
+        "demand_paths": demand_paths,
+        "daily_summary": daily_summary,
+        "resolved_sampling_method": resolved_method,
+        "history_observations": int(history_values.size),
+        "starting_inventory": float(starting_inventory),
+        "production_rate_per_day": float(production_rate_per_day),
+        "lead_time_days": float(lead_time_days),
+        "reorder_point_units": float(r_point),
+        "safety_stock_units": float(s_stock),
+    }
+
+
 def run_monte_carlo_simulation(
     avg_demand: float,
     std_dev: float,
@@ -270,59 +473,29 @@ def run_monte_carlo_simulation(
     horizon_days: int = 14,
     iterations: int = 1000,
     random_seed: int = 42,
+    demand_history: pd.Series | np.ndarray | list[float] | None = None,
+    sampling_method: str = "bootstrap",
+    block_size: int = 1,
+    starting_inventory: float | None = None,
+    production_rate_per_day: float = 0.0,
 ) -> tuple[float, list[list[float]]]:
     """
-    Improved Monte Carlo simulation for tracking daily paths.
-    Returns the stockout probability and a matrix (iterations x horizon_days)
-    with inventory trajectories.
+    Backward-compatible wrapper returning stockout probability and inventory paths.
     """
-    avg_demand = max(float(avg_demand), 0.0)
-    std_dev = max(float(std_dev), 0.0)
-    r_point = max(float(r_point), 0.0)
-    s_stock = max(float(s_stock), r_point)
-    lead_time_days = max(float(lead_time_days), 0.0)
-    horizon_days = max(int(horizon_days), 1)
-    iterations = max(int(iterations), 1)
-
-    if avg_demand == 0 and std_dev == 0:
-        return 0.0, [[s_stock] * horizon_days for _ in range(iterations)]
-
-    rng = np.random.default_rng(random_seed)
-    lead_time_steps = max(int(round(lead_time_days)), 0)
-    stockout_count = 0
-    all_paths: list[list[float]] = []
-
-    for _ in range(iterations):
-        inventory = s_stock
-        has_stockout = False
-        pending_orders: dict[int, float] = {}
-        daily_path = []
-
-        for day in range(horizon_days):
-            inventory += pending_orders.pop(day, 0.0)
-
-            daily_demand = max(float(rng.normal(avg_demand, std_dev)), 0.0)
-            fulfilled_demand = min(inventory, daily_demand)
-            inventory -= fulfilled_demand
-
-            if daily_demand > fulfilled_demand:
-                has_stockout = True
-
-            if inventory <= r_point and not pending_orders:
-                order_qty = max(s_stock - inventory, 0.0)
-                arrival_day = day + lead_time_steps
-                if arrival_day <= day:
-                    # Guard against zero/negative lead-time edge cases so orders
-                    # are not dropped from the simulation state.
-                    inventory += order_qty
-                elif arrival_day < horizon_days:
-                    pending_orders[arrival_day] = order_qty
-
-            daily_path.append(float(inventory))
-
-        if has_stockout:
-            stockout_count += 1
-        all_paths.append(daily_path)
-
-    prob_of_stockout = stockout_count / iterations
-    return float(prob_of_stockout), all_paths
+    result = run_inventory_monte_carlo(
+        avg_demand=avg_demand,
+        std_dev=std_dev,
+        r_point=r_point,
+        s_stock=s_stock,
+        lead_time_days=lead_time_days,
+        horizon_days=horizon_days,
+        iterations=iterations,
+        random_seed=random_seed,
+        demand_history=demand_history,
+        sampling_method=sampling_method,
+        block_size=block_size,
+        starting_inventory=starting_inventory,
+        production_rate_per_day=production_rate_per_day,
+    )
+    inventory_paths = np.asarray(result["inventory_paths"], dtype=float)
+    return float(result["stockout_probability"]), inventory_paths.tolist()
