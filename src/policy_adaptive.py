@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from logging import config
 import os
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool

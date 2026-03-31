@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -9,8 +8,25 @@ import random
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
-import plotly.figure_factory as ff
 import streamlit as st
+
+# --- PROJECT IMPORTS ---
+from src.metrics import (
+    CostProxyConfig,
+    run_inventory_monte_carlo,
+)
+from src.backtest import (
+    apply_replay_acceptance_filter,
+    build_policy_frame_from_panel,
+    compare_policy_to_baseline_summary,
+    simulate_inventory_path,
+    summarize_policy_simulation,
+)
+from src.data_loading import load_parquet_dataset
+from src.demo_helpers import plot_policy_comparison, selector_options
+from src.policy_adaptive import IntegratedMILPConfig, recommend_policy_by_integrated_milp
+from src.preprocessing import build_pair_level_panel, clean_daily_demand, normalize_policy_config
+
 
 # --- GLOBAL SETTINGS ---
 random.seed(42)
@@ -48,22 +64,6 @@ DEFAULT_PRECOMPUTED_MILP_CONFIG = {
     "milp_time_limit_seconds": 20.0,
 }
 
-# --- PROJECT IMPORTS ---
-from src.metrics import (
-    CostProxyConfig,
-    run_inventory_monte_carlo,
-)
-from src.backtest import (
-    apply_replay_acceptance_filter,
-    build_policy_frame_from_panel,
-    compare_policy_to_baseline_summary,
-    simulate_inventory_path,
-    summarize_policy_simulation,
-)
-from src.data_loading import load_parquet_dataset
-from src.demo_helpers import plot_policy_comparison, selector_options
-from src.policy_adaptive import IntegratedMILPConfig, recommend_policy_by_integrated_milp
-from src.preprocessing import build_pair_level_panel, clean_daily_demand, normalize_policy_config
 
 # --- PAGE CONFIG ---
 st.set_page_config(page_title="Policy Explorer", layout="wide")
@@ -79,7 +79,8 @@ def _row_scalar(row: pd.Series, key: str, default=np.nan):
                 value = row.get(alt_key, default)
                 break
     if isinstance(value, pd.Series):
-        if value.empty: return default
+        if value.empty: 
+            return default
         non_null = value.dropna()
         return non_null.iloc[0] if not non_null.empty else value.iloc[0]
     return value
