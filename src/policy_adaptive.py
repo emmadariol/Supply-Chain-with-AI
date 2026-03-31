@@ -37,7 +37,6 @@ class IntegratedMILPConfig:
     horizon_days: int = 28
     solver_names: tuple[str, ...] = ("SCIP", "CBC_MIXED_INTEGER_PROGRAMMING")
     time_limit_seconds: float = 20.0
-    mip_relative_gap: float = 0.01
 
 
 class IntegratedMILPSolveError(RuntimeError):
@@ -188,7 +187,7 @@ def _minimum_active_production_rate(
     available_cap = max(configured_production_rate, avg_production_qty, 0.0)
     if available_cap <= 0.0:
         return 0.0
-    floor_units = float(np.ceil(max(1.0, avg_demand_qty * 0.01)))
+    floor_units = float(np.ceil(max(10.0, avg_demand_qty * 0.01)))
     return float(min(floor_units, available_cap))
 
 
@@ -247,7 +246,6 @@ def recommend_production_posture(
 
     if (
         overstock_ratio >= 3.0
-        and production_coverage > 1.2
         and network_absorption_share < 0.05
         and stockout_rate < 0.02
     ):
@@ -260,14 +258,14 @@ def recommend_production_posture(
             "production_posture": "reduce_local_production",
             "recommended_production_rate_per_day": float(min_active_rate),
             "production_posture_reason": (
-                "Observed stock is far above target and production materially exceeds demand; "
-                "local production is reduced to a minimal non-zero floor instead of pausing."
+                "Observed stock is far above target and local production should be burned down aggressively; "
+                "production is reduced to a minimal non-zero floor instead of pausing."
             ),
         }
 
     if (
         overstock_ratio >= 1.5
-        and production_coverage > 1.05
+        and (production_coverage > 1.05 or overstock_ratio >= 2.0)
         and network_absorption_share < 0.10
         and stockout_rate < 0.05
     ):
