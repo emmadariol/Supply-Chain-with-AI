@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -34,8 +35,8 @@ FULL_PREPROCESSING_SCOPE_PATH = DEFAULT_OUTPUT_DIR / "preprocessing_scope.json"
 
 @dataclass(frozen=True)
 class PipelineRunConfig:
-    target_service_level: float | None = 0.95
-    stockout_penalty_multiplier: float = 10.0
+    target_service_level: float | None = 0.97
+    stockout_penalty_multiplier: float = 5.0
     holding_rate_per_day: float = 0.0005
     fixed_transfer_cost: float = 150.0
     variable_cost_per_ton_km: float = 0.5
@@ -45,7 +46,7 @@ class PipelineRunConfig:
     distance_normalizer_km: float = 400.0
     milp_horizon_days: int = 62
     milp_time_limit_seconds: float = 60.0
-    n_jobs: int = 1
+    n_jobs: int = max((os.cpu_count() or 1) - 1, 1)
     run_full_network: bool = True
     max_sample_skus: int = 5
     force_rebuild_clean_artifacts: bool = False
