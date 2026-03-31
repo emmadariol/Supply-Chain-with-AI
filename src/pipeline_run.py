@@ -29,22 +29,22 @@ from src.preprocessing import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "tables"
+FULL_PREPROCESSING_SCOPE_PATH = DEFAULT_OUTPUT_DIR / "preprocessing_scope.json"
 
 
 @dataclass(frozen=True)
 class PipelineRunConfig:
     target_service_level: float | None = 0.95
-    stockout_penalty_multiplier: float = 50.0
-    holding_rate_per_day: float = 0.02
-    fixed_transfer_cost: float = 0.2
-    variable_cost_per_ton_km: float = 0.1
+    stockout_penalty_multiplier: float = 10.0
+    holding_rate_per_day: float = 0.0005
+    fixed_transfer_cost: float = 150.0
+    variable_cost_per_ton_km: float = 0.5
     minimum_transfer_qty: float = 1.0
-    isolation_penalty_weight: float = 0.1
+    isolation_penalty_weight: float = 0.5
     lead_time_normalizer_days: float = 3.0
     distance_normalizer_km: float = 400.0
     milp_horizon_days: int = 62
     milp_time_limit_seconds: float = 60.0
-    milp_relative_gap: float = 0.01
     n_jobs: int = 1
     run_full_network: bool = True
     max_sample_skus: int = 5
@@ -124,11 +124,20 @@ def _load_or_build_modeling_tables(
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     daily_path = output_dir / "daily_demand_clean.parquet"
     pair_path = output_dir / "pair_level_panel.parquet"
+    preprocessing_scope_path = output_dir / "preprocessing_scope.json"
 
     warehouse_distances = load_parquet_dataset("warehouse_distances")
 
-    if (not force_rebuild) and daily_path.exists() and pair_path.exists():
-        _log("Using existing clean artifacts")
+    full_scope_available = False
+    if preprocessing_scope_path.exists():
+        try:
+            preprocessing_scope = json.loads(preprocessing_scope_path.read_text())
+            full_scope_available = bool(preprocessing_scope.get("run_full_network"))
+        except json.JSONDecodeError:
+            full_scope_available = False
+
+    if (not force_rebuild) and daily_path.exists() and pair_path.exists() and full_scope_available:
+        _log("Using existing full-network clean artifacts")
         daily_demand_clean = pd.read_parquet(daily_path)
         pair_panel = pd.read_parquet(pair_path)
         _log(
@@ -137,7 +146,7 @@ def _load_or_build_modeling_tables(
         )
         return daily_demand_clean, pair_panel, warehouse_distances
 
-    _log("Clean artifacts not found or rebuild forced; loading raw datasets")
+    _log("Full-network clean artifacts not found, not trusted, or rebuild forced; loading raw datasets")
     raw_demand = load_parquet_dataset("daily_demand")
     config_raw = load_parquet_dataset("warehouse_product_config")
     products = load_parquet_dataset("products")
@@ -170,6 +179,23 @@ def _load_or_build_modeling_tables(
     return daily_demand_clean, pair_panel, warehouse_distances
 
 
+def _write_preprocessing_scope_metadata(
+    *,
+    output_dir: Path,
+    run_full_network: bool,
+    daily_rows: int,
+    pair_rows: int,
+) -> Path:
+    metadata_path = output_dir / "preprocessing_scope.json"
+    metadata = {
+        "run_full_network": bool(run_full_network),
+        "daily_rows": int(daily_rows),
+        "pair_rows": int(pair_rows),
+    }
+    metadata_path.write_text(json.dumps(metadata, indent=2))
+    return metadata_path
+
+
 def run_pipeline(config: PipelineRunConfig, *, output_dir: Path = DEFAULT_OUTPUT_DIR) -> dict[str, Path]:
     _log(f"Starting pipeline. Output directory: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -198,25 +224,55 @@ def run_pipeline(config: PipelineRunConfig, *, output_dir: Path = DEFAULT_OUTPUT
 
     daily_path = output_dir / "daily_demand_clean.parquet"
     pair_path = output_dir / "pair_level_panel.parquet"
-    if (
+    if config.run_full_network and (
         bool(config.force_rebuild_clean_artifacts)
         or not daily_path.exists()
         or not pair_path.exists()
-        or not config.run_full_network
     ):
-        _log("Writing preprocessing artifacts")
+        _log("Writing canonical full-network preprocessing artifacts")
         written_outputs = write_local_preprocessing_outputs(
             daily_demand_clean=daily_demand_clean,
             pair_panel=pair_panel,
             output_dir=output_dir,
         )
-        _log("Preprocessing artifacts written")
-    else:
+        written_outputs["preprocessing_scope"] = _write_preprocessing_scope_metadata(
+            output_dir=output_dir,
+            run_full_network=True,
+            daily_rows=len(daily_demand_clean),
+            pair_rows=len(pair_panel),
+        )
+        _log("Canonical full-network preprocessing artifacts written")
+    elif config.run_full_network:
         written_outputs = {
             "daily_demand_clean": daily_path,
             "pair_level_panel": pair_path,
+            "preprocessing_scope": output_dir / "preprocessing_scope.json",
         }
-        _log("Keeping existing preprocessing artifacts")
+        _log("Keeping existing canonical full-network preprocessing artifacts")
+    else:
+        sample_daily_path = output_dir / "daily_demand_clean_sample.parquet"
+        sample_pair_path = output_dir / "pair_level_panel_sample.parquet"
+        sample_scope_path = output_dir / "preprocessing_scope_sample.json"
+        _log("Writing sample-scoped preprocessing artifacts without overwriting canonical full-network inputs")
+        daily_demand_clean.to_parquet(sample_daily_path, index=False)
+        pair_panel.to_parquet(sample_pair_path, index=False)
+        sample_scope_path.write_text(
+            json.dumps(
+                {
+                    "run_full_network": False,
+                    "daily_rows": int(len(daily_demand_clean)),
+                    "pair_rows": int(len(pair_panel)),
+                    "max_sample_skus": int(config.max_sample_skus),
+                },
+                indent=2,
+            )
+        )
+        written_outputs = {
+            "daily_demand_clean": sample_daily_path,
+            "pair_level_panel": sample_pair_path,
+            "preprocessing_scope": sample_scope_path,
+        }
+        _log("Sample-scoped preprocessing artifacts written")
 
     _log("Building baseline replay summary")
     baseline_summary = _build_baseline_summary(
@@ -239,7 +295,6 @@ def run_pipeline(config: PipelineRunConfig, *, output_dir: Path = DEFAULT_OUTPUT
     milp_config = IntegratedMILPConfig(
         horizon_days=int(config.milp_horizon_days),
         time_limit_seconds=float(config.milp_time_limit_seconds),
-        mip_relative_gap=float(config.milp_relative_gap),
     )
 
     _log("Running integrated MILP recommendations")
@@ -294,12 +349,13 @@ def run_pipeline(config: PipelineRunConfig, *, output_dir: Path = DEFAULT_OUTPUT
     )
     _log(f"Deployed replay comparison ready: rows={len(deployed_comparison)}")
 
-    raw_recommendations_path = output_dir / "integrated_milp_recommendations.parquet"
-    deployed_recommendations_path = output_dir / "integrated_milp_deployed_recommendations.parquet"
-    raw_comparison_path = output_dir / "integrated_milp_raw_backtest_comparison.parquet"
-    deployed_comparison_path = output_dir / "integrated_milp_backtest_comparison.parquet"
-    baseline_summary_path = output_dir / "integrated_milp_baseline_summary.parquet"
-    selected_config_path = output_dir / "integrated_milp_selected_config.json"
+    artifact_suffix = "" if config.run_full_network else "_sample"
+    raw_recommendations_path = output_dir / f"integrated_milp_recommendations{artifact_suffix}.parquet"
+    deployed_recommendations_path = output_dir / f"integrated_milp_deployed_recommendations{artifact_suffix}.parquet"
+    raw_comparison_path = output_dir / f"integrated_milp_raw_backtest_comparison{artifact_suffix}.parquet"
+    deployed_comparison_path = output_dir / f"integrated_milp_backtest_comparison{artifact_suffix}.parquet"
+    baseline_summary_path = output_dir / f"integrated_milp_baseline_summary{artifact_suffix}.parquet"
+    selected_config_path = output_dir / f"integrated_milp_selected_config{artifact_suffix}.json"
 
     _log("Writing final artifacts")
     recommendations.to_parquet(raw_recommendations_path, index=False)
@@ -321,7 +377,6 @@ def run_pipeline(config: PipelineRunConfig, *, output_dir: Path = DEFAULT_OUTPUT
         "distance_normalizer_km": config.distance_normalizer_km,
         "milp_horizon_days": config.milp_horizon_days,
         "milp_time_limit_seconds": config.milp_time_limit_seconds,
-        "milp_relative_gap": config.milp_relative_gap,
         "n_jobs": config.n_jobs,
         "run_full_network": config.run_full_network,
         "max_sample_skus": config.max_sample_skus,
@@ -359,7 +414,6 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--distance-normalizer-km", type=float, default=400.0)
     parser.add_argument("--milp-horizon-days", type=int, default=62)
     parser.add_argument("--milp-time-limit-seconds", type=float, default=60.0)
-    parser.add_argument("--milp-relative-gap", type=float, default=0.01)
     parser.add_argument("--n-jobs", type=int, default=1)
     parser.add_argument("--sample-network", action="store_true")
     parser.add_argument("--max-sample-skus", type=int, default=5)
@@ -383,7 +437,6 @@ def main() -> None:
         distance_normalizer_km=float(args.distance_normalizer_km),
         milp_horizon_days=int(args.milp_horizon_days),
         milp_time_limit_seconds=float(args.milp_time_limit_seconds),
-        milp_relative_gap=float(args.milp_relative_gap),
         n_jobs=int(args.n_jobs),
         run_full_network=not bool(args.sample_network),
         max_sample_skus=int(args.max_sample_skus),

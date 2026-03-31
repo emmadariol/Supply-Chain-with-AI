@@ -18,8 +18,11 @@ OUTPUT_OPTIMIZATION_DIR = PROJECT_ROOT / "outputs" / "optimization"
 SAVED_DAILY_DEMAND_PATH = OUTPUT_TABLE_DIR / "daily_demand_clean.parquet"
 SAVED_PAIR_PANEL_PATH = OUTPUT_TABLE_DIR / "pair_level_panel.parquet"
 SAVED_DEPLOYED_RECS_PATH = OUTPUT_TABLE_DIR / "integrated_milp_deployed_recommendations.parquet"
+SAVED_BACKTEST_COMPARISON_PATH = OUTPUT_TABLE_DIR / "integrated_milp_backtest_comparison.parquet"
 SAVED_SELECTED_CONFIG_PATH = OUTPUT_TABLE_DIR / "integrated_milp_selected_config.json"
 NEW_SOURCING_RECOMMENDATION_PATH = OUTPUT_OPTIMIZATION_DIR / "new_sourcing_recommendation.csv"
+PREPROCESSING_SCOPE_PATH = OUTPUT_TABLE_DIR / "preprocessing_scope.json"
+ADVANCED_MODE_HISTORY_DAYS = 30
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.append(str(PROJECT_ROOT))
 
@@ -36,7 +39,6 @@ DEFAULT_PRECOMPUTED_MILP_CONFIG = {
     "distance_normalizer_km": 400.0,
     "milp_horizon_days": 28,
     "milp_time_limit_seconds": 20.0,
-    "milp_relative_gap": 0.01,
 }
 
 # --- PROJECT IMPORTS ---
@@ -80,54 +82,6 @@ def _row_float(row: pd.Series, key: str, default: float = 0.0) -> float:
     coerced = pd.to_numeric(pd.Series([value]), errors="coerce").fillna(default).iloc[0]
     return float(coerced)
 
-def _is_likely_cumulative(series: pd.Series) -> bool:
-    """Heuristic to detect if a series is cumulative (e.g., ERP meter readings)."""
-    s = pd.to_numeric(series, errors="coerce").dropna()
-    if len(s) < 5: return False
-    diffs = s.diff().dropna()
-    return float((diffs >= 0).mean()) >= 0.97 and float(s.iloc[-1] - s.iloc[0]) > 0
-
-def _to_daily_increments(series: pd.Series) -> pd.Series:
-    """Convert cumulative counters to daily delta values."""
-    s = pd.to_numeric(series, errors="coerce")
-    inc = s.diff()
-    if len(inc) > 0:
-        inc.iloc[0] = s.iloc[0] if pd.notna(s.iloc[0]) else 0.0
-    return inc.fillna(0.0).clip(lower=0.0)
-
-def _prepare_pair_history_for_plot(pair_history: pd.DataFrame, initial_stock_units: float) -> tuple[pd.DataFrame, list[str]]:
-    """Clean history and reconstruct inventory if cumulative data is detected."""
-    plot_df = pair_history.sort_values("day_index").copy()
-    cumulative_cols: list[str] = []
-    stock_is_cumulative = "stock_qty" in plot_df.columns and _is_likely_cumulative(plot_df["stock_qty"])
-
-    for col in ["production_qty", "received_qty", "shipped_to_network_qty"]:
-        should_convert_flow = (
-            col in plot_df.columns
-            and (_is_likely_cumulative(plot_df[col]) or stock_is_cumulative)
-        )
-        if should_convert_flow:
-            cumulative_cols.append(col)
-            plot_df[col] = _to_daily_increments(plot_df[col])
-
-    if stock_is_cumulative:
-        cumulative_cols.append("stock_qty")
-        reconstructed = []
-        curr = max(float(initial_stock_units), 0.0)
-        for _, row in plot_df.iterrows():
-            prod = float(row.get("production_qty", 0.0) or 0.0)
-            recv = float(row.get("received_qty", 0.0) or 0.0)
-            ship = float(row.get("shipped_to_network_qty", 0.0) or 0.0)
-            demand = max(float(row.get("demand_qty", 0.0) or 0.0), 0.0)
-            unmet = max(float(row.get("unmet_demand_qty", 0.0) or 0.0), 0.0)
-            sales = max(demand - unmet, 0.0)
-            curr = max(curr + prod + recv - ship - sales, 0.0)
-            reconstructed.append(curr)
-        plot_df["stock_qty_plot"] = reconstructed
-    else:
-        plot_df["stock_qty_plot"] = plot_df["stock_qty"]
-    return plot_df, cumulative_cols
-
 # --- DATA CACHING ---
 
 @st.cache_data
@@ -162,6 +116,19 @@ def load_project_data(prefer_saved_artifacts: bool = True):
 
 
 @st.cache_data
+def recent_demand_window(demand: pd.DataFrame, history_days: int) -> pd.DataFrame:
+    if demand.empty:
+        return demand.copy()
+    history_days = max(int(history_days), 1)
+    day_index = pd.to_numeric(demand["day_index"], errors="coerce")
+    if day_index.dropna().empty:
+        return demand.copy()
+    max_day = int(day_index.dropna().max())
+    min_day = max_day - history_days + 1
+    return demand.loc[day_index >= min_day].copy()
+
+
+@st.cache_data
 def load_saved_deployed_recommendations() -> pd.DataFrame:
     return pd.read_parquet(SAVED_DEPLOYED_RECS_PATH)
 
@@ -174,6 +141,35 @@ def load_saved_selected_policy_config() -> dict[str, float]:
         if isinstance(loaded, dict):
             config.update(loaded)
     return config
+
+
+@st.cache_data
+def load_artifact_version_info() -> pd.DataFrame:
+    artifact_specs = [
+        ("daily_demand_clean", SAVED_DAILY_DEMAND_PATH),
+        ("pair_level_panel", SAVED_PAIR_PANEL_PATH),
+        ("deployed_recommendations", SAVED_DEPLOYED_RECS_PATH),
+        ("backtest_comparison", SAVED_BACKTEST_COMPARISON_PATH),
+        ("selected_config", SAVED_SELECTED_CONFIG_PATH),
+        ("preprocessing_scope", PREPROCESSING_SCOPE_PATH),
+    ]
+    rows: list[dict[str, object]] = []
+    for artifact_name, path in artifact_specs:
+        exists = path.exists()
+        mtime = (
+            pd.Timestamp(path.stat().st_mtime, unit="s").strftime("%Y-%m-%d %H:%M:%S")
+            if exists
+            else "missing"
+        )
+        rows.append(
+            {
+                "artifact": artifact_name,
+                "path": str(path.name),
+                "exists": bool(exists),
+                "modified_at": mtime,
+            }
+        )
+    return pd.DataFrame(rows)
 
 
 @st.cache_data
@@ -226,7 +222,6 @@ def compute_advanced_deployed_recommendations(
     distance_normalizer_km: float,
     milp_horizon_days: int,
     milp_time_limit_seconds: float,
-    milp_relative_gap: float,
     n_jobs: int = 1,
 ) -> pd.DataFrame:
     cost_config = CostProxyConfig(
@@ -242,7 +237,6 @@ def compute_advanced_deployed_recommendations(
     milp_config = IntegratedMILPConfig(
         horizon_days=int(milp_horizon_days),
         time_limit_seconds=float(milp_time_limit_seconds),
-        mip_relative_gap=float(milp_relative_gap),
     )
 
     recommendations = recommend_policy_by_integrated_milp(
@@ -293,7 +287,6 @@ def recompute_single_sku_deployed_recommendations(
     distance_normalizer_km: float,
     milp_horizon_days: int,
     milp_time_limit_seconds: float,
-    milp_relative_gap: float,
 ) -> pd.DataFrame:
     """Fast-mode rescue path: recompute one SKU with current code to avoid stale artifacts."""
     sku_panel = panel.loc[panel["sku_id"] == sku_id].copy()
@@ -314,7 +307,6 @@ def recompute_single_sku_deployed_recommendations(
     milp_config = IntegratedMILPConfig(
         horizon_days=int(milp_horizon_days),
         time_limit_seconds=float(milp_time_limit_seconds),
-        mip_relative_gap=float(milp_relative_gap),
     )
 
     recommendations = recommend_policy_by_integrated_milp(
@@ -427,6 +419,7 @@ def plot_inventory_replay(
                 y=stockout_points["sim_stock_qty"],
                 name="Replay Stockout",
                 mode="markers",
+                showlegend=False,
                 marker=dict(color="#D62728", size=9, symbol="x"),
                 hovertemplate="Date=%{x}<br>Inventory=%{y}<extra>Replay Stockout</extra>",
             )
@@ -488,6 +481,7 @@ def plot_actual_history(
                     y=stockouts[stock_col],
                     name="Actual Stockout (History)",
                     mode="markers",
+                    showlegend=False,
                     marker=dict(color="#D62728", size=9, symbol="x"),
                 )
             )
@@ -524,10 +518,6 @@ def display_savings_dashboard(selected_row: pd.Series):
     )
     st.caption("These are optimization-objective proxy costs, not replay-realized P&L.")
 
-    with st.expander("More detail"):
-        st.metric("Posture", str(selected_row.get("production_posture", "N/A")).replace("_", " ").title())
-        st.caption("Policy output is limited to inventory and production controls.")
-
 def display_suggested_policy(selected_row: pd.Series, warehouses_df: pd.DataFrame | None = None):
     """Summarizes the policy the operator should use."""
     st.subheader("2. Recommended Operating Policy")
@@ -547,10 +537,6 @@ def display_suggested_policy(selected_row: pd.Series, warehouses_df: pd.DataFram
         st.metric("Suggested Production Rate", f"{r_prod:.1f}")
         st.caption("units/day (recommended)", help="What the model recommends")
     
-    st.info(
-        f"**Production Strategy:** {str(selected_row.get('production_posture', 'Unknown')).replace('_', ' ').title()}"
-    )
-
     st.caption("These are the main settings the operator should use for this warehouse-SKU pair.")
 
 def summarize_simulation_kpis(sim_df, pair_history):
@@ -658,6 +644,8 @@ except Exception as e:
 # Parallel CPU replay remains available in notebooks/CLI pipelines.
 default_replay_n_jobs = 1
 replay_n_jobs = default_replay_n_jobs
+advanced_mode_demand = recent_demand_window(data["demand"], ADVANCED_MODE_HISTORY_DAYS)
+active_demand = data["demand"]
 
 # --- SIDEBAR: OPERATOR CONTROLS ---
 st.sidebar.title("Operator Controls")
@@ -678,7 +666,6 @@ default_lead_time_normalizer_days = float(selected_policy_config.get("lead_time_
 default_distance_normalizer_km = float(selected_policy_config.get("distance_normalizer_km", 400.0))
 default_milp_horizon_days = int(selected_policy_config.get("milp_horizon_days", 28))
 default_milp_time_limit = float(selected_policy_config.get("milp_time_limit_seconds", 20.0))
-default_milp_gap = float(selected_policy_config.get("milp_relative_gap", 0.01))
 
 target_sl = default_target_sl
 stockout_p = default_stockout_p
@@ -691,7 +678,6 @@ lead_time_normalizer_days = default_lead_time_normalizer_days
 distance_normalizer_km = default_distance_normalizer_km
 milp_horizon_days = default_milp_horizon_days
 milp_time_limit = default_milp_time_limit
-milp_gap = default_milp_gap
 target_service_level_for_solver: float | None = default_target_sl
 
 st.sidebar.markdown("---")
@@ -717,9 +703,11 @@ if run_mode == "Fast mode (precomputed)":
     st.sidebar.caption(f"Distance normalizer km: {distance_normalizer_km:.1f}")
     st.sidebar.caption(f"MILP horizon days: {milp_horizon_days}")
     st.sidebar.caption(f"MILP time limit (sec): {milp_time_limit:.1f}")
-    st.sidebar.caption(f"MILP relative gap: {milp_gap:.3f}")
 else:
     st.sidebar.subheader("Advanced Parameters")
+    st.sidebar.caption(
+        f"Advanced mode runs live optimization and replay on the most recent {ADVANCED_MODE_HISTORY_DAYS} days."
+    )
     enforce_service_constraint = st.sidebar.toggle(
         "Enforce service-level constraint",
         value=True,
@@ -815,14 +803,6 @@ else:
         value=default_milp_time_limit,
         key="adv_milp_time_limit",
     )
-    milp_gap = st.sidebar.slider(
-        "MILP relative gap",
-        min_value=0.0,
-        max_value=0.2,
-        step=0.005,
-        value=default_milp_gap,
-        key="adv_milp_gap",
-    )
     replay_n_jobs = default_replay_n_jobs
 
     target_service_level_for_solver = target_sl if enforce_service_constraint else None
@@ -834,7 +814,7 @@ else:
 
     baseline_summary = compute_baseline_summary(
         panel=data["panel"],
-        demand=data["demand"],
+        demand=advanced_mode_demand,
         n_jobs=replay_n_jobs,
     )
 
@@ -850,7 +830,6 @@ else:
         round(float(distance_normalizer_km), 6),
         int(milp_horizon_days),
         round(float(milp_time_limit), 6),
-        round(float(milp_gap), 6),
         int(replay_n_jobs),
     )
     has_cached_advanced = "advanced_deployed_recs" in st.session_state
@@ -862,7 +841,7 @@ else:
         with st.spinner("Running integrated MILP + replay validation..."):
             deployed_recs = compute_advanced_deployed_recommendations(
                 panel=data["panel"],
-                demand=data["demand"],
+                demand=advanced_mode_demand,
                 distances=data["distances"],
                 baseline_summary=baseline_summary,
                 target_service_level=target_service_level_for_solver,
@@ -876,7 +855,6 @@ else:
                 distance_normalizer_km=distance_normalizer_km,
                 milp_horizon_days=milp_horizon_days,
                 milp_time_limit_seconds=milp_time_limit,
-                milp_relative_gap=milp_gap,
                 n_jobs=replay_n_jobs,
             )
         st.session_state["advanced_deployed_recs"] = deployed_recs
@@ -888,6 +866,7 @@ else:
     else:
         deployed_recs = load_saved_deployed_recommendations()
         st.sidebar.info("Showing fast precomputed results. Click 'Run Advanced Optimization' to apply current sliders.")
+    active_demand = advanced_mode_demand
 
 full_panel = data["panel"].merge(
     deployed_recs,
@@ -912,17 +891,14 @@ selected_row = full_panel.loc[
     (full_panel["warehouse_id"] == sel_wh) & (full_panel["sku_id"] == sel_sku)
 ].iloc[0].copy()
 
-pair_history = data["demand"].loc[
-    (data["demand"]["warehouse_id"] == sel_wh) & (data["demand"]["sku_id"] == sel_sku)
+pair_history = active_demand.loc[
+    (active_demand["warehouse_id"] == sel_wh) & (active_demand["sku_id"] == sel_sku)
 ].copy()
 if pair_history.empty:
     st.warning("No historical records available for this warehouse-SKU pair.")
     st.stop()
 
-pair_history, _ = _prepare_pair_history_for_plot(
-    pair_history,
-    float(_row_scalar(selected_row, "initial_stock_units", 0.0)),
-)
+pair_history = pair_history.sort_values("day_index").copy()
 
 rec_pol_df = build_policy_frame(
     selected_row,
@@ -995,21 +971,6 @@ if keep_baseline_policy:
 
 # SECTION 1: IMPACT & COSTS
 display_savings_dashboard(active_row)
-baseline_proxy_cost = _row_float(active_row, "baseline_total_cost_proxy", 0.0)
-deployed_proxy_cost = _row_float(active_row, "recommended_total_cost_proxy", 0.0)
-inventory_expansion = (
-    (deployed_k["avg_inventory"] / bk["avg_inventory"])
-    if bk["avg_inventory"] > 1e-9
-    else (float("inf") if deployed_k["avg_inventory"] > 0 else 1.0)
-)
-if (
-    deployed_proxy_cost < baseline_proxy_cost * 0.8
-    and inventory_expansion >= 2.0
-):
-    st.warning(
-        "Proxy cost and replay trajectory are diverging for this pair: replay inventory is much higher while "
-        "the optimization proxy is lower. Prioritize replay metrics here and re-run notebook artifacts with the latest code."
-    )
 st.plotly_chart(
     plot_cost_breakdown(
         active_row,
@@ -1048,7 +1009,6 @@ st.divider()
 
 # SECTION 3: REPLAY PROOF
 st.subheader("3. Backtest Check")
-st.info("Left chart shows actual historical data from dataset. Right chart shows replay simulation under the displayed deployed policy.")
 st.caption("Left: real demand + real inventory history. Right: same historical demand replayed through policy logic, with simulated inventory.")
 
 # Metrics Grid
@@ -1224,3 +1184,23 @@ if run_mc:
             legend=dict(orientation="h", y=1.15)
         )
         st.plotly_chart(fig_mc, width="stretch")
+
+st.divider()
+
+artifact_version_info = load_artifact_version_info()
+canonical_artifacts = artifact_version_info.loc[
+    artifact_version_info["artifact"].isin(
+        ["deployed_recommendations", "backtest_comparison", "selected_config"]
+    )
+    & artifact_version_info["exists"]
+].copy()
+artifact_alignment = "aligned"
+if not canonical_artifacts.empty and canonical_artifacts["modified_at"].nunique() > 1:
+    artifact_alignment = "mismatch"
+
+with st.expander("Artifact Version", expanded=False):
+    st.caption(
+        f"Canonical artifact status: {artifact_alignment}. "
+        "Use this block to verify that saved recommendations, replay output, and selected config were generated together."
+    )
+    st.dataframe(artifact_version_info, width="stretch", hide_index=True)

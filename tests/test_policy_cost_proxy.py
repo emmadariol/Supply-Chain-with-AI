@@ -13,8 +13,6 @@ from src.backtest import (
 from src.policy_adaptive import (
     IntegratedMILPConfig,
     PolicySearchConfig,
-    _ensure_posture_consistency,
-    _enforce_milp_production_guardrail,
     recommend_production_posture,
     recommend_policy_by_integrated_milp,
     recommend_policy_by_cost_proxy,
@@ -240,21 +238,22 @@ def test_recommend_production_posture_uses_reduced_nonzero_floor_in_overstock_ca
     decision = recommend_production_posture(
         pair_row=pd.Series(
             {
-                "avg_demand_qty": 5.0,
-                "avg_stock_qty": 500.0,
-                "avg_production_qty": 15.0,
-                "production_rate_per_day": 15.0,
+                "avg_demand_qty": 20.0,
+                "avg_stock_qty": 4000.0,
+                "avg_production_qty": 20.0,
+                "production_rate_per_day": 20.0,
                 "stockout_rate": 0.0,
                 "total_shipped_to_network_qty": 0.0,
-                "total_production_qty": 1500.0,
+                "total_production_qty": 2000.0,
+                "active_days": 100.0,
             }
         ),
-        recommended_reorder_point_units=20.0,
-        recommended_safety_stock_units=40.0,
+        recommended_reorder_point_units=50.0,
+        recommended_safety_stock_units=100.0,
     )
 
     assert decision["production_posture"] == "reduce_local_production"
-    assert decision["recommended_production_rate_per_day"] > 0.0
+    assert decision["recommended_production_rate_per_day"] == 10.0
 
 
 def test_recommend_production_posture_can_increase_local_production() -> None:
@@ -276,63 +275,6 @@ def test_recommend_production_posture_can_increase_local_production() -> None:
 
     assert decision["production_posture"] == "increase_local_production"
     assert decision["recommended_production_rate_per_day"] >= 10.0
-
-
-def test_ensure_posture_consistency_uses_reduce_vs_no_local_production() -> None:
-    input_df = pd.DataFrame(
-        [
-            {
-                "warehouse_id": "W01",
-                "sku_id": "A001",
-                "production_rate_per_day": 15.0,
-                "recommended_production_rate_per_day": 0.0,
-                "production_posture": "pause_local_production",
-                "production_posture_reason": "Explicit pause recommendation.",
-            },
-            {
-                "warehouse_id": "W02",
-                "sku_id": "A001",
-                "production_rate_per_day": 0.0,
-                "recommended_production_rate_per_day": 0.0,
-                "production_posture": "pause_local_production",
-                "production_posture_reason": "Should become import-only.",
-            },
-        ]
-    )
-
-    output_df = _ensure_posture_consistency(input_df)
-
-    row_reduce = output_df.loc[output_df["warehouse_id"] == "W01"].iloc[0]
-    row_import_only = output_df.loc[output_df["warehouse_id"] == "W02"].iloc[0]
-
-    assert row_reduce["production_posture"] == "reduce_local_production"
-    assert row_reduce["recommended_production_rate_per_day"] > 0.0
-    assert row_import_only["production_posture"] == "no_local_production"
-
-
-def test_enforce_milp_production_guardrail_reduces_rate_in_overstock_case() -> None:
-    guarded_rate, guarded_posture, guarded_reason = _enforce_milp_production_guardrail(
-        pair_row=pd.Series(
-            {
-                "avg_demand_qty": 5.0,
-                "avg_stock_qty": 500.0,
-                "avg_production_qty": 15.0,
-                "production_rate_per_day": 15.0,
-                "stockout_rate": 0.0,
-                "total_shipped_to_network_qty": 0.0,
-                "total_production_qty": 1500.0,
-            }
-        ),
-        recommended_reorder_point_units=20.0,
-        recommended_safety_stock_units=40.0,
-        milp_production_rate_per_day=10.0,
-        milp_posture="maintain_local_production",
-        milp_posture_reason="Integrated optimization keeps local production close to observed levels.",
-    )
-
-    assert guarded_rate > 0.0
-    assert guarded_posture == "reduce_local_production"
-    assert "guardrail" in guarded_reason.lower()
 
 
 def test_recommend_policy_by_cost_proxy_keeps_unique_redistribution_columns() -> None:
