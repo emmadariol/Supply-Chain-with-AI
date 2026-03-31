@@ -11,21 +11,25 @@ import plotly.graph_objects as go
 import streamlit as st
 
 # --- PROJECT IMPORTS ---
-from src.metrics import (
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.append(str(PROJECT_ROOT))
+
+from src.metrics import ( # noqa: E402
     CostProxyConfig,
     run_inventory_monte_carlo,
 )
-from src.backtest import (
+from src.backtest import ( # noqa: E402
     apply_replay_acceptance_filter,
     build_policy_frame_from_panel,
     compare_policy_to_baseline_summary,
     simulate_inventory_path,
     summarize_policy_simulation,
 )
-from src.data_loading import load_parquet_dataset
-from src.demo_helpers import plot_policy_comparison, selector_options
-from src.policy_adaptive import IntegratedMILPConfig, recommend_policy_by_integrated_milp
-from src.preprocessing import build_pair_level_panel, clean_daily_demand, normalize_policy_config
+from src.data_loading import load_parquet_dataset # noqa: E402
+from src.demo_helpers import plot_policy_comparison, selector_options # noqa: E402
+from src.policy_adaptive import IntegratedMILPConfig, recommend_policy_by_integrated_milp # noqa: E402
+from src.preprocessing import build_pair_level_panel, clean_daily_demand, normalize_policy_config # noqa: E402
 
 
 # --- GLOBAL SETTINGS ---
@@ -34,7 +38,6 @@ np.random.seed(42)
 
 
 # --- SYSTEM PATH SETUP ---
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_TABLE_DIR = PROJECT_ROOT / "outputs" / "tables"
 OUTPUT_OPTIMIZATION_DIR = PROJECT_ROOT / "outputs" / "optimization"
 SAVED_DAILY_DEMAND_PATH = OUTPUT_TABLE_DIR / "daily_demand_clean.parquet"
@@ -46,8 +49,7 @@ SAVED_SELECTED_CONFIG_PATH = OUTPUT_TABLE_DIR / "integrated_milp_selected_config
 NEW_SOURCING_RECOMMENDATION_PATH = OUTPUT_OPTIMIZATION_DIR / "new_sourcing_recommendation.csv"
 PREPROCESSING_SCOPE_PATH = OUTPUT_TABLE_DIR / "preprocessing_scope.json"
 ADVANCED_MODE_HISTORY_DAYS = 30
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.append(str(PROJECT_ROOT))
+
 
 DEFAULT_PRECOMPUTED_MILP_CONFIG = {
     "policy_mode": "integrated_milp_precomputed",
