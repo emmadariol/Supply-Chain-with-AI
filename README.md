@@ -1,6 +1,13 @@
-# Supply Chain with AI
+# Supply Chain 
 
-An AI-powered decision support system for multi-warehouse inventory policy design.
+A decision-support system for multi-warehouse inventory policy design.
+
+## Important Before Running
+
+- Required datasets are not included in this repository and cannot be published online.
+- Before running the pipeline or app, manually place the required parquet files in the `data/` folder.
+- The integrated MILP optimizer typically needs at least 20 minutes to find a good solution.
+- As a consequence, full pipeline execution can take some time.
 
 This project helps supply chain teams redesign `(warehouse, SKU)` policies using historical operational data, optimization, and replay-based validation. The system recommends how much stock to protect, when to reorder, and how much to produce locally, then shows the business impact through an interactive demo.
 
@@ -76,8 +83,9 @@ It simulates demand paths over a planning horizon using deterministic lead time 
 - expected unmet quantity
 - expected total demand
 - average replenishment orders
+- 95% confidence intervals for the main aggregate metrics
 
-For the main aggregate outputs, the app also shows 95% confidence intervals (CI95) in a compact table.
+In the Streamlit Monte Carlo section, confidence intervals are shown directly with the metric cards to make uncertainty interpretation immediate.
 
 ### 5. Deployment Filter
 
@@ -91,7 +99,7 @@ The Streamlit app provides:
 - warehouse-level summary views
 - pair-level policy comparison
 - replay-based cost views
-- Monte Carlo CI95 risk summary for deployed policies
+- Monte Carlo KPI summary with confidence intervals for deployed policies
 - interactive warehouse / SKU exploration
 
 This makes the project suitable both for technical review and for business-facing demo sessions.
@@ -168,6 +176,28 @@ streamlit run app/streamlit_app.py
 
 The pipeline command regenerates the clean modeling tables, integrated MILP recommendations, deployed recommendations, replay comparison tables, warehouse summary artifacts, and the saved config used by the app.
 By default, it uses the current notebook `02_integrated_milp_policy.ipynb` parameter set.
+
+Runtime note:
+
+- Ensure datasets are manually available in `data/` before execution.
+- The optimizer phase usually takes at least 20 minutes, so end-to-end pipeline runtime may be longer.
+
+## Continuous Integration (CI)
+
+The repository includes a GitHub Actions CI pipeline in `.github/workflows/ci.yml`.
+
+On pushes and pull requests to the main branches, CI runs:
+
+- Ruff lint checks on `src/` and `app/`
+- mock data generation for test execution
+- full pytest suite
+- sample-network pipeline smoke test
+
+Local pre-check command (recommended before pushing changes):
+
+```bash
+ruff check src app && pytest tests/ && python -m src.pipeline_run --sample-network
+```
 
 Execution scope options:
 
