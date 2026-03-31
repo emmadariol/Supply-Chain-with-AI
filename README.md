@@ -87,8 +87,8 @@ Only recommendations that hold up in replay are retained as deployed recommendat
 
 The Streamlit app provides:
 
-- a fast mode backed by saved recommendation artifacts
-- an advanced mode that recomputes recommendations live
+- a saved recommendation experience backed by precomputed artifacts
+- warehouse-level summary views
 - pair-level policy comparison
 - replay-based cost views
 - Monte Carlo CI95 risk summary for deployed policies
@@ -150,6 +150,8 @@ The project can materialize reusable artifacts under `outputs/tables/`, includin
 - `daily_demand_clean.parquet`
 - `pair_level_panel.parquet`
 - `integrated_milp_deployed_recommendations.parquet`
+- `integrated_milp_warehouse_summary.parquet`
+- `integrated_milp_warehouse_top_pairs.parquet`
 - `integrated_milp_selected_config.json`
 
 These artifacts support fast iteration and demo-ready execution.
@@ -164,7 +166,7 @@ python -m src.pipeline_run
 streamlit run app/streamlit_app.py
 ```
 
-The pipeline command regenerates the clean modeling tables, integrated MILP recommendations, deployed recommendations, replay comparison tables, and the saved config used by the app.
+The pipeline command regenerates the clean modeling tables, integrated MILP recommendations, deployed recommendations, replay comparison tables, warehouse summary artifacts, and the saved config used by the app.
 By default, it uses the current notebook `02_integrated_milp_policy.ipynb` parameter set.
 
 Execution scope options:
@@ -192,3 +194,10 @@ That combination makes it valuable for supply chain teams that want better inven
 The Monte Carlo component is designed for pair-level uncertainty validation. It stress-tests deployed warehouse-SKU policies under uncertain demand.
 
 It is not a full network stochastic MILP validation layer. Cross-warehouse flow re-optimization under uncertainty is outside the current scope.
+
+## Transparency
+
+Computational resources beyond the free tier:
+
+- ChatGPT Pro was used during code development.
+- No paid cloud GPU instances, university clusters, or dedicated external hardware were used for the project workflow.
