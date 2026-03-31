@@ -1,7 +1,12 @@
 import pandas as pd
 import pytest
 
-from src.metrics import CostProxyConfig, pair_policy_cost_components, run_monte_carlo_simulation
+from src.metrics import (
+    CostProxyConfig,
+    pair_policy_cost_components,
+    run_inventory_monte_carlo,
+    run_monte_carlo_simulation,
+)
 from src.backtest import (
     apply_replay_acceptance_filter,
     build_policy_frame_from_panel,
@@ -1127,6 +1132,76 @@ def test_monte_carlo_rewards_higher_target_stock() -> None:
     )
 
     assert high_target_prob < low_target_prob
+
+
+def test_inventory_monte_carlo_bootstrap_uses_historical_demand() -> None:
+    result = run_inventory_monte_carlo(
+        avg_demand=0.0,
+        std_dev=0.0,
+        r_point=0.0,
+        s_stock=5.0,
+        lead_time_days=1.0,
+        horizon_days=1,
+        iterations=25,
+        random_seed=123,
+        demand_history=[10.0],
+        sampling_method="bootstrap",
+    )
+
+    assert result["resolved_sampling_method"] == "bootstrap"
+    assert result["stockout_probability"] == pytest.approx(1.0)
+    assert result["expected_unmet_qty"] == pytest.approx(5.0)
+
+
+def test_inventory_monte_carlo_includes_production_rate() -> None:
+    no_prod = run_inventory_monte_carlo(
+        avg_demand=0.0,
+        std_dev=0.0,
+        r_point=0.0,
+        s_stock=0.0,
+        lead_time_days=1.0,
+        horizon_days=5,
+        iterations=100,
+        random_seed=123,
+        demand_history=[4.0],
+        sampling_method="bootstrap",
+        starting_inventory=0.0,
+        production_rate_per_day=0.0,
+    )
+    with_prod = run_inventory_monte_carlo(
+        avg_demand=0.0,
+        std_dev=0.0,
+        r_point=0.0,
+        s_stock=0.0,
+        lead_time_days=1.0,
+        horizon_days=5,
+        iterations=100,
+        random_seed=123,
+        demand_history=[4.0],
+        sampling_method="bootstrap",
+        starting_inventory=0.0,
+        production_rate_per_day=4.0,
+    )
+
+    assert with_prod["stockout_probability"] < no_prod["stockout_probability"]
+    assert with_prod["fill_rate_mean"] > no_prod["fill_rate_mean"]
+
+
+def test_inventory_monte_carlo_falls_back_to_normal_without_history() -> None:
+    result = run_inventory_monte_carlo(
+        avg_demand=3.0,
+        std_dev=0.0,
+        r_point=2.0,
+        s_stock=6.0,
+        lead_time_days=1.0,
+        horizon_days=3,
+        iterations=10,
+        random_seed=123,
+        demand_history=[],
+        sampling_method="bootstrap",
+    )
+
+    assert result["resolved_sampling_method"] == "normal"
 
 
 def test_simulate_inventory_path_respects_local_production() -> None:
