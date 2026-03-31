@@ -416,11 +416,13 @@ def run_inventory_monte_carlo(
 
     total_demand_by_path = demand_paths.sum(axis=1)
     total_unmet_by_path = unmet_paths.sum(axis=1)
-    fill_rate_by_path = np.where(
-        total_demand_by_path > 0,
-        1.0 - (total_unmet_by_path / total_demand_by_path),
-        1.0,
+    unmet_share_by_path = np.divide(
+        total_unmet_by_path,
+        total_demand_by_path,
+        out=np.zeros_like(total_unmet_by_path, dtype=float),
+        where=total_demand_by_path > 0,
     )
+    fill_rate_by_path = 1.0 - unmet_share_by_path
     path_stockout = stockout_flags.any(axis=1)
     cumulative_stockout = np.maximum.accumulate(stockout_flags, axis=1)
 
