@@ -503,8 +503,17 @@ def summarize_policy_simulation(
     """
     Summarize a policy replay at ``(warehouse_id, sku_id)`` level.
     """
+    demand_input = daily_demand.copy()
+    for required_col, default_value in {
+        "demand_qty": 0.0,
+        "stockout_flag": False,
+        "unmet_demand_qty": 0.0,
+    }.items():
+        if required_col not in demand_input.columns:
+            demand_input[required_col] = default_value
+
     demand_summary = (
-        daily_demand.groupby(["warehouse_id", "sku_id"], dropna=False)
+        demand_input.groupby(["warehouse_id", "sku_id"], dropna=False)
         .agg(
             total_demand_qty=("demand_qty", lambda s: pd.to_numeric(s, errors="coerce").fillna(0.0).sum()),
             observed_stockout_days=("stockout_flag", lambda s: pd.Series(s).fillna(False).astype(bool).sum()),
