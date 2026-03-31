@@ -65,7 +65,21 @@ Recommended policies are replayed on historical daily demand to measure:
 
 This creates a practical bridge between optimization output and operational realism.
 
-### 4. Deployment Filter
+### 4. Monte Carlo Risk Validation
+
+The Streamlit app also includes Monte Carlo uncertainty testing for deployed pair policies.
+
+It simulates demand paths over a planning horizon using deterministic lead time and policy-consistent inventory dynamics, then reports:
+
+- horizon stockout risk
+- expected fill rate
+- expected unmet quantity
+- expected total demand
+- average replenishment orders
+
+For the main aggregate outputs, the app also shows 95% confidence intervals (CI95) in a compact table.
+
+### 5. Deployment Filter
 
 Only recommendations that hold up in replay are retained as deployed recommendations, creating a safer path from model output to decision support.
 
@@ -77,6 +91,7 @@ The Streamlit app provides:
 - an advanced mode that recomputes recommendations live
 - pair-level policy comparison
 - replay-based cost views
+- Monte Carlo CI95 risk summary for deployed policies
 - interactive warehouse / SKU exploration
 
 This makes the project suitable both for technical review and for business-facing demo sessions.
@@ -171,3 +186,9 @@ It connects:
 - a user-facing interface for decision makers
 
 That combination makes it valuable for supply chain teams that want better inventory decisions without relying on static rules or opaque black-box outputs.
+
+## Scope Note on Monte Carlo
+
+The Monte Carlo component is designed for pair-level uncertainty validation. It stress-tests deployed warehouse-SKU policies under uncertain demand.
+
+It is not a full network stochastic MILP validation layer. Cross-warehouse flow re-optimization under uncertainty is outside the current scope.
