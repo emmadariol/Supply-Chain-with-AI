@@ -1,32 +1,28 @@
 from __future__ import annotations
 
 import json
+import random
 import sys
 from pathlib import Path
 
-import random
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.append(str(PROJECT_ROOT))
+
 # --- PROJECT IMPORTS ---
-from src.metrics import (
-    CostProxyConfig,
-    run_inventory_monte_carlo,
-)
+from src.metrics import run_inventory_monte_carlo
 from src.backtest import (
-    apply_replay_acceptance_filter,
     build_policy_frame_from_panel,
-    compare_policy_to_baseline_summary,
     simulate_inventory_path,
-    summarize_policy_simulation,
 )
 from src.data_loading import load_parquet_dataset
 from src.demo_helpers import plot_policy_comparison, selector_options
-from src.policy_adaptive import IntegratedMILPConfig, recommend_policy_by_integrated_milp
 from src.preprocessing import build_pair_level_panel, clean_daily_demand, normalize_policy_config
-
 
 # --- GLOBAL SETTINGS ---
 random.seed(42)
@@ -34,7 +30,6 @@ np.random.seed(42)
 
 
 # --- SYSTEM PATH SETUP ---
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_TABLE_DIR = PROJECT_ROOT / "outputs" / "tables"
 OUTPUT_OPTIMIZATION_DIR = PROJECT_ROOT / "outputs" / "optimization"
 SAVED_DAILY_DEMAND_PATH = OUTPUT_TABLE_DIR / "daily_demand_clean.parquet"
@@ -42,12 +37,11 @@ SAVED_PAIR_PANEL_PATH = OUTPUT_TABLE_DIR / "pair_level_panel.parquet"
 SAVED_RAW_RECS_PATH = OUTPUT_TABLE_DIR / "integrated_milp_recommendations.parquet"
 SAVED_DEPLOYED_RECS_PATH = OUTPUT_TABLE_DIR / "integrated_milp_deployed_recommendations.parquet"
 SAVED_BACKTEST_COMPARISON_PATH = OUTPUT_TABLE_DIR / "integrated_milp_backtest_comparison.parquet"
+SAVED_WAREHOUSE_SUMMARY_PATH = OUTPUT_TABLE_DIR / "integrated_milp_warehouse_summary.parquet"
+SAVED_WAREHOUSE_TOP_PAIRS_PATH = OUTPUT_TABLE_DIR / "integrated_milp_warehouse_top_pairs.parquet"
 SAVED_SELECTED_CONFIG_PATH = OUTPUT_TABLE_DIR / "integrated_milp_selected_config.json"
 NEW_SOURCING_RECOMMENDATION_PATH = OUTPUT_OPTIMIZATION_DIR / "new_sourcing_recommendation.csv"
 PREPROCESSING_SCOPE_PATH = OUTPUT_TABLE_DIR / "preprocessing_scope.json"
-ADVANCED_MODE_HISTORY_DAYS = 30
-if str(PROJECT_ROOT) not in sys.path:
-    sys.path.append(str(PROJECT_ROOT))
 
 DEFAULT_PRECOMPUTED_MILP_CONFIG = {
     "policy_mode": "integrated_milp_precomputed",
@@ -126,19 +120,6 @@ def load_project_data(prefer_saved_artifacts: bool = True):
 
 
 @st.cache_data
-def recent_demand_window(demand: pd.DataFrame, history_days: int) -> pd.DataFrame:
-    if demand.empty:
-        return demand.copy()
-    history_days = max(int(history_days), 1)
-    day_index = pd.to_numeric(demand["day_index"], errors="coerce")
-    if day_index.dropna().empty:
-        return demand.copy()
-    max_day = int(day_index.dropna().max())
-    min_day = max_day - history_days + 1
-    return demand.loc[day_index >= min_day].copy()
-
-
-@st.cache_data
 def load_saved_raw_recommendations() -> pd.DataFrame:
     return pd.read_parquet(SAVED_RAW_RECS_PATH)
 
@@ -166,6 +147,8 @@ def load_artifact_version_info() -> pd.DataFrame:
         ("raw_recommendations", SAVED_RAW_RECS_PATH),
         ("deployed_recommendations", SAVED_DEPLOYED_RECS_PATH),
         ("backtest_comparison", SAVED_BACKTEST_COMPARISON_PATH),
+        ("warehouse_summary", SAVED_WAREHOUSE_SUMMARY_PATH),
+        ("warehouse_top_pairs", SAVED_WAREHOUSE_TOP_PAIRS_PATH),
         ("selected_config", SAVED_SELECTED_CONFIG_PATH),
         ("preprocessing_scope", PREPROCESSING_SCOPE_PATH),
     ]
@@ -194,97 +177,14 @@ def load_sourcing_recommendations() -> pd.DataFrame:
 
 
 @st.cache_data
-def compute_baseline_summary(
-    panel: pd.DataFrame,
-    demand: pd.DataFrame,
-    n_jobs: int = 1,
-) -> pd.DataFrame:
-    baseline_policy = build_policy_frame_from_panel(
-        panel,
-        reorder_point_col="reorder_point_units",
-        safety_stock_col="safety_stock_units",
-    )
-    baseline_sim = simulate_inventory_path(
-        demand,
-        baseline_policy,
-        n_jobs=n_jobs,
-    )
-    return summarize_policy_simulation(baseline_sim, demand).rename(
-        columns={
-            "simulated_stockout_days": "baseline_stockout_days",
-            "simulated_unmet_qty": "baseline_unmet_qty",
-            "simulated_avg_inventory": "baseline_avg_inventory",
-            "simulated_total_import_arrivals": "baseline_total_import_arrivals",
-            "simulated_total_replenishment_arrivals": "baseline_total_replenishment_arrivals",
-            "simulated_fill_rate": "baseline_fill_rate",
-        }
-    )
+def load_saved_warehouse_summary() -> pd.DataFrame:
+    return pd.read_parquet(SAVED_WAREHOUSE_SUMMARY_PATH)
 
 
 @st.cache_data
-def compute_advanced_policy_outputs(
-    panel: pd.DataFrame,
-    demand: pd.DataFrame,
-    distances: pd.DataFrame,
-    baseline_summary: pd.DataFrame,
-    target_service_level: float | None,
-    stockout_penalty: float,
-    holding_rate: float,
-    fixed_transfer_cost: float,
-    variable_cost_per_ton_km: float,
-    minimum_transfer_qty: float,
-    isolation_penalty_weight: float,
-    lead_time_normalizer_days: float,
-    distance_normalizer_km: float,
-    milp_horizon_days: int,
-    milp_time_limit_seconds: float,
-    n_jobs: int = 1,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    cost_config = CostProxyConfig(
-        stockout_penalty_multiplier=float(stockout_penalty),
-        holding_rate_per_day=float(holding_rate),
-        fixed_transfer_cost=float(fixed_transfer_cost),
-        variable_cost_per_ton_km=float(variable_cost_per_ton_km),
-        minimum_transfer_qty=float(minimum_transfer_qty),
-        isolation_penalty_weight=float(isolation_penalty_weight),
-        lead_time_normalizer_days=float(lead_time_normalizer_days),
-        distance_normalizer_km=float(distance_normalizer_km),
-    )
-    milp_config = IntegratedMILPConfig(
-        horizon_days=int(milp_horizon_days),
-        time_limit_seconds=float(milp_time_limit_seconds),
-    )
+def load_saved_warehouse_top_pairs() -> pd.DataFrame:
+    return pd.read_parquet(SAVED_WAREHOUSE_TOP_PAIRS_PATH)
 
-    recommendations = recommend_policy_by_integrated_milp(
-        pair_level_panel=panel,
-        daily_demand=demand,
-        warehouse_distances=distances,
-        cost_config=cost_config,
-        milp_config=milp_config,
-        target_service_level=target_service_level,
-        n_jobs=n_jobs,
-    )
-
-    recommended_panel = panel.merge(recommendations, on=["warehouse_id", "sku_id"], how="left")
-    recommended_policy = build_policy_frame_from_panel(
-        recommended_panel,
-        reorder_point_col="recommended_reorder_point_units",
-        safety_stock_col="recommended_safety_stock_units",
-        production_rate_col="recommended_production_rate_per_day",
-    )
-
-    _, comparison = compare_policy_to_baseline_summary(
-        daily_demand=demand,
-        baseline_summary=baseline_summary,
-        recommended_policy=recommended_policy,
-        n_jobs=n_jobs,
-    )
-    deployed_recommendations = apply_replay_acceptance_filter(
-        pair_level_panel=panel,
-        recommendations=recommendations,
-        comparison=comparison,
-    )
-    return recommendations, deployed_recommendations
 
 # --- VISUALIZATION HELPERS ---
 
@@ -326,6 +226,142 @@ def plot_cost_breakdown(
     ])
     fig.update_layout(barmode="group", height=350, margin=dict(l=10, r=10, t=30, b=10), yaxis_title="Estimated Cost (€)")
     return fig
+
+
+def plot_cost_component_comparison(
+    baseline_components: dict[str, float],
+    deployed_components: dict[str, float],
+    *,
+    title: str,
+    deployed_label: str = "Deployed",
+) -> go.Figure:
+    """Compare warehouse-level baseline vs deployed cost components."""
+    categories = ["Service", "Holding", "Redistribution"]
+    baseline = [
+        float(baseline_components.get("service", 0.0)),
+        float(baseline_components.get("holding", 0.0)),
+        float(baseline_components.get("redistribution", 0.0)),
+    ]
+    deployed = [
+        float(deployed_components.get("service", 0.0)),
+        float(deployed_components.get("holding", 0.0)),
+        float(deployed_components.get("redistribution", 0.0)),
+    ]
+    fig = go.Figure(
+        data=[
+            go.Bar(name="Baseline", x=categories, y=baseline, marker_color="#EF553B"),
+            go.Bar(name=deployed_label, x=categories, y=deployed, marker_color="#00CC96"),
+        ]
+    )
+    fig.update_layout(
+        title=title,
+        barmode="group",
+        height=330,
+        margin=dict(l=10, r=10, t=40, b=10),
+        yaxis_title="Cost (€)",
+    )
+    return fig
+
+
+def display_warehouse_summary(warehouse_id: str, warehouse_summary: dict[str, object]) -> None:
+    """Render the warehouse-level summary dashboard."""
+    st.subheader(f"Warehouse {warehouse_id} Summary")
+
+    summary_c1, summary_c2, summary_c3, summary_c4 = st.columns(4)
+    summary_c1.markdown(
+        (
+            "<div style='padding:0.4rem 0;'>"
+            "<div style='font-size:0.95rem;color:#5b6470;'>"
+            "<span style='color:#7C3AED;font-weight:800;'>Baseline Retained</span>"
+            "</div>"
+            f"<div style='font-size:2rem;font-weight:800;color:#7C3AED;'>{warehouse_summary['retained_pairs']}</div>"
+            "</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+    summary_c2.markdown(
+        (
+            "<div style='padding:0.4rem 0;'>"
+            "<div style='font-size:0.95rem;color:#5b6470;'>"
+            "<span style='color:#15803D;font-weight:800;'>Policy Accepted</span>"
+            "</div>"
+            f"<div style='font-size:2rem;font-weight:800;color:#15803D;'>{warehouse_summary['accepted_pairs']}</div>"
+            "</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+    summary_c3.metric("Acceptance Rate", f"{warehouse_summary['acceptance_rate']:.1%}")
+    summary_c4.metric("Active Pairs", f"{warehouse_summary['active_pairs']}")
+
+    baseline_replay_total = float(warehouse_summary["baseline_replay_total"])
+    deployed_replay_total = float(warehouse_summary["deployed_replay_total"])
+    baseline_proxy_total = float(warehouse_summary["baseline_proxy_total"])
+    deployed_proxy_total = float(warehouse_summary["deployed_proxy_total"])
+    replay_delta_pct = (
+        ((deployed_replay_total - baseline_replay_total) / baseline_replay_total) * 100
+        if baseline_replay_total > 0
+        else 0.0
+    )
+    proxy_delta_pct = (
+        ((deployed_proxy_total - baseline_proxy_total) / baseline_proxy_total) * 100
+        if baseline_proxy_total > 0
+        else 0.0
+    )
+
+    warehouse_cost_c1, warehouse_cost_c2, warehouse_cost_c3, warehouse_cost_c4 = st.columns(4)
+    warehouse_cost_c1.metric("Baseline Replay Cost (€)", f"€{baseline_replay_total:,.0f}")
+    warehouse_cost_c2.metric(
+        "Deployed Replay Cost (€)",
+        f"€{deployed_replay_total:,.0f}",
+        delta=f"{replay_delta_pct:+.1f}%",
+        delta_color="inverse",
+    )
+    warehouse_cost_c3.metric("Baseline Proxy Cost (€)", f"€{baseline_proxy_total:,.0f}")
+    warehouse_cost_c4.metric(
+        "Deployed Proxy Cost (€)",
+        f"€{deployed_proxy_total:,.0f}",
+        delta=f"{proxy_delta_pct:+.1f}%",
+        delta_color="inverse",
+    )
+
+    warehouse_chart_c1, warehouse_chart_c2 = st.columns(2)
+    with warehouse_chart_c1:
+        st.plotly_chart(
+            plot_cost_component_comparison(
+                warehouse_summary["baseline_replay_components"],
+                warehouse_summary["deployed_replay_components"],
+                title="Warehouse Replay Cost Breakdown",
+            ),
+            width="stretch",
+        )
+    with warehouse_chart_c2:
+        st.plotly_chart(
+            plot_cost_component_comparison(
+                warehouse_summary["baseline_proxy_components"],
+                warehouse_summary["deployed_proxy_components"],
+                title="Warehouse Proxy Cost Breakdown",
+            ),
+            width="stretch",
+        )
+
+    top_pairs = warehouse_summary["top_pairs"]
+    if isinstance(top_pairs, pd.DataFrame) and not top_pairs.empty:
+        st.caption("Top warehouse pairs by deployed proxy cost improvement.")
+        st.dataframe(
+            top_pairs.rename(
+                columns={
+                    "sku_id": "SKU",
+                    "deployment_status": "Deployment Status",
+                    "baseline_proxy_cost": "Baseline Proxy Cost (€)",
+                    "deployed_proxy_cost": "Deployed Proxy Cost (€)",
+                    "proxy_delta": "Delta (€)",
+                }
+            ),
+            width="stretch",
+            hide_index=True,
+        )
+
+    st.divider()
 
 
 def _monthly_demand_bars(df: pd.DataFrame) -> pd.DataFrame:
@@ -581,13 +617,13 @@ def display_suggested_policy(selected_row: pd.Series):
     st.caption("Baseline values from the current policy, versus the policy suggested by the model.")
 
     b1, b2, b3 = st.columns(3)
-    b1.metric("Baseline ROP", f"{b_rop:.0f}")
-    b2.metric("Baseline Safety Stock", f"{b_ss:.0f}")
+    b1.metric("Baseline Safety Stock", f"{b_ss:.0f}")
+    b2.metric("Baseline ROP", f"{b_rop:.0f}")
     b3.metric("Baseline Production Rate", f"{baseline_prod:.1f}")
 
     r1, r2, r3 = st.columns(3)
-    r1.metric("Suggested ROP", f"{r_rop:.0f}", delta=f"{r_rop - b_rop:+.0f}")
-    r2.metric("Suggested Safety Stock", f"{r_ss:.0f}", delta=f"{r_ss - b_ss:+.0f}")
+    r1.metric("Suggested Safety Stock", f"{r_ss:.0f}", delta=f"{r_ss - b_ss:+.0f}")
+    r2.metric("Suggested ROP", f"{r_rop:.0f}", delta=f"{r_rop - b_rop:+.0f}")
     r3.metric("Suggested Production Rate", f"{r_prod:.1f}", delta=f"{r_prod - baseline_prod:+.1f}")
 
 def summarize_simulation_kpis(sim_df, pair_history):
@@ -659,6 +695,192 @@ def compute_replay_cost_components(
     }
 
 
+@st.cache_data
+def compute_warehouse_summary(
+    warehouse_id: str,
+    suggested_panel: pd.DataFrame,
+    deployed_panel: pd.DataFrame,
+    demand: pd.DataFrame,
+    *,
+    stockout_penalty_multiplier: float,
+    holding_rate_per_day: float,
+    fixed_transfer_cost: float,
+    variable_cost_per_ton_km: float,
+) -> dict[str, object]:
+    """Aggregate baseline vs deployed outcomes for one warehouse."""
+    suggested_wh = suggested_panel.loc[suggested_panel["warehouse_id"].astype(str) == str(warehouse_id)].copy()
+    deployed_wh = deployed_panel.loc[deployed_panel["warehouse_id"].astype(str) == str(warehouse_id)].copy()
+    demand_wh = demand.loc[demand["warehouse_id"].astype(str) == str(warehouse_id)].copy()
+
+    if suggested_wh.empty or deployed_wh.empty or demand_wh.empty:
+        zero_components = {"service": 0.0, "holding": 0.0, "redistribution": 0.0, "total": 0.0}
+        return {
+            "active_pairs": 0,
+            "accepted_pairs": 0,
+            "retained_pairs": 0,
+            "acceptance_rate": 0.0,
+            "baseline_proxy_total": 0.0,
+            "deployed_proxy_total": 0.0,
+            "baseline_proxy_components": zero_components,
+            "deployed_proxy_components": zero_components,
+            "baseline_replay_total": 0.0,
+            "deployed_replay_total": 0.0,
+            "baseline_replay_components": zero_components,
+            "deployed_replay_components": zero_components,
+            "top_pairs": pd.DataFrame(),
+        }
+
+    baseline_policy = build_policy_frame_from_panel(
+        suggested_wh,
+        reorder_point_col="reorder_point_units",
+        safety_stock_col="safety_stock_units",
+        production_rate_col="production_rate_per_day",
+    )
+    deployed_policy = build_policy_frame_from_panel(
+        deployed_wh,
+        reorder_point_col="recommended_reorder_point_units",
+        safety_stock_col="recommended_safety_stock_units",
+        production_rate_col="recommended_production_rate_per_day",
+    )
+
+    baseline_sim = simulate_inventory_path(demand_wh, baseline_policy)
+    deployed_sim = simulate_inventory_path(demand_wh, deployed_policy)
+
+    baseline_replay_components = {"service": 0.0, "holding": 0.0, "redistribution": 0.0, "total": 0.0}
+    deployed_replay_components = {"service": 0.0, "holding": 0.0, "redistribution": 0.0, "total": 0.0}
+    top_pair_rows: list[dict[str, object]] = []
+
+    for _, deployed_row in deployed_wh.iterrows():
+        sku_id = str(_row_scalar(deployed_row, "sku_id", ""))
+        baseline_row = suggested_wh.loc[suggested_wh["sku_id"].astype(str) == sku_id].iloc[0]
+
+        baseline_pair_sim = baseline_sim.loc[
+            baseline_sim["warehouse_id"].astype(str).eq(str(warehouse_id))
+            & baseline_sim["sku_id"].astype(str).eq(sku_id)
+        ].copy()
+        deployed_pair_sim = deployed_sim.loc[
+            deployed_sim["warehouse_id"].astype(str).eq(str(warehouse_id))
+            & deployed_sim["sku_id"].astype(str).eq(sku_id)
+        ].copy()
+
+        unit_cost = _row_float(deployed_row, "unit_cost_eur", 0.0)
+        unit_weight = _row_float(deployed_row, "unit_weight_kg", 0.0)
+        distance_km = _row_float(deployed_row, "inbound_distance_km_median", 0.0)
+        baseline_isolation = max(_row_float(deployed_row, "baseline_warehouse_isolation_factor", 1.0), 1.0)
+        deployed_isolation = (
+            baseline_isolation
+            if str(_row_scalar(deployed_row, "deployment_status", "accepted")) == "baseline_retained"
+            else max(
+                _row_float(deployed_row, "recommended_warehouse_isolation_factor", baseline_isolation),
+                1.0,
+            )
+        )
+
+        baseline_pair_costs = compute_replay_cost_components(
+            baseline_pair_sim,
+            unit_cost_eur=unit_cost,
+            unit_weight_kg=unit_weight,
+            stockout_penalty_multiplier=stockout_penalty_multiplier,
+            holding_rate_per_day=holding_rate_per_day,
+            fixed_transfer_cost=fixed_transfer_cost,
+            variable_cost_per_ton_km=variable_cost_per_ton_km,
+            distance_km=distance_km,
+            isolation_factor=baseline_isolation,
+        )
+        deployed_pair_costs = compute_replay_cost_components(
+            deployed_pair_sim,
+            unit_cost_eur=unit_cost,
+            unit_weight_kg=unit_weight,
+            stockout_penalty_multiplier=stockout_penalty_multiplier,
+            holding_rate_per_day=holding_rate_per_day,
+            fixed_transfer_cost=fixed_transfer_cost,
+            variable_cost_per_ton_km=variable_cost_per_ton_km,
+            distance_km=distance_km,
+            isolation_factor=deployed_isolation,
+        )
+
+        for key in baseline_replay_components:
+            baseline_replay_components[key] += float(baseline_pair_costs.get(key, 0.0))
+            deployed_replay_components[key] += float(deployed_pair_costs.get(key, 0.0))
+
+        deployment_status = str(_row_scalar(deployed_row, "deployment_status", "accepted"))
+        deployed_proxy_total = (
+            _row_float(deployed_row, "baseline_total_cost_proxy", 0.0)
+            if deployment_status == "baseline_retained"
+            else _row_float(deployed_row, "recommended_total_cost_proxy", 0.0)
+        )
+        top_pair_rows.append(
+            {
+                "sku_id": sku_id,
+                "deployment_status": deployment_status,
+                "baseline_proxy_cost": _row_float(baseline_row, "baseline_total_cost_proxy", 0.0),
+                "deployed_proxy_cost": deployed_proxy_total,
+                "proxy_delta": deployed_proxy_total - _row_float(baseline_row, "baseline_total_cost_proxy", 0.0),
+            }
+        )
+
+    retained_mask = deployed_wh["deployment_status"].astype(str).eq("baseline_retained")
+    accepted_pairs = int((~retained_mask).sum())
+    retained_pairs = int(retained_mask.sum())
+    active_pairs = int(len(deployed_wh))
+
+    baseline_proxy_components = {
+        "service": float(pd.to_numeric(suggested_wh["baseline_service_cost"], errors="coerce").fillna(0.0).sum()),
+        "holding": float(pd.to_numeric(suggested_wh["baseline_holding_cost"], errors="coerce").fillna(0.0).sum()),
+        "redistribution": float(pd.to_numeric(suggested_wh["baseline_redistribution_cost"], errors="coerce").fillna(0.0).sum()),
+    }
+    baseline_proxy_components["total"] = sum(baseline_proxy_components.values())
+
+    deployed_proxy_service = pd.to_numeric(
+        np.where(
+            retained_mask,
+            deployed_wh["baseline_service_cost"],
+            deployed_wh["recommended_service_cost"],
+        ),
+        errors="coerce",
+    )
+    deployed_proxy_holding = pd.to_numeric(
+        np.where(
+            retained_mask,
+            deployed_wh["baseline_holding_cost"],
+            deployed_wh["recommended_holding_cost"],
+        ),
+        errors="coerce",
+    )
+    deployed_proxy_redistribution = pd.to_numeric(
+        np.where(
+            retained_mask,
+            deployed_wh["baseline_redistribution_cost"],
+            deployed_wh["recommended_redistribution_cost"],
+        ),
+        errors="coerce",
+    )
+    deployed_proxy_components = {
+        "service": float(pd.Series(deployed_proxy_service).fillna(0.0).sum()),
+        "holding": float(pd.Series(deployed_proxy_holding).fillna(0.0).sum()),
+        "redistribution": float(pd.Series(deployed_proxy_redistribution).fillna(0.0).sum()),
+    }
+    deployed_proxy_components["total"] = sum(deployed_proxy_components.values())
+
+    top_pairs = pd.DataFrame(top_pair_rows).sort_values("proxy_delta", ascending=True).head(5)
+
+    return {
+        "active_pairs": active_pairs,
+        "accepted_pairs": accepted_pairs,
+        "retained_pairs": retained_pairs,
+        "acceptance_rate": (accepted_pairs / active_pairs) if active_pairs > 0 else 0.0,
+        "baseline_proxy_total": float(baseline_proxy_components["total"]),
+        "deployed_proxy_total": float(deployed_proxy_components["total"]),
+        "baseline_proxy_components": baseline_proxy_components,
+        "deployed_proxy_components": deployed_proxy_components,
+        "baseline_replay_total": float(baseline_replay_components["total"]),
+        "deployed_replay_total": float(deployed_replay_components["total"]),
+        "baseline_replay_components": baseline_replay_components,
+        "deployed_replay_components": deployed_replay_components,
+        "top_pairs": top_pairs,
+    }
+
+
 def build_policy_frame(
     row,
     rop_key,
@@ -695,16 +917,21 @@ except Exception as e:
 # Parallel CPU replay remains available in notebooks/CLI pipelines.
 default_replay_n_jobs = 1
 replay_n_jobs = default_replay_n_jobs
-advanced_mode_demand = recent_demand_window(data["demand"], ADVANCED_MODE_HISTORY_DAYS)
 active_demand = data["demand"]
 
 # --- SIDEBAR: OPERATOR CONTROLS ---
 st.sidebar.title("Operator Controls")
-run_mode = st.sidebar.radio(
-    "Execution Mode",
-    options=["Fast mode (precomputed)", "Advanced mode (live)"],
-    index=0,
+
+panel_for_selection = data["panel"]
+st.sidebar.subheader("Pair Selection")
+warehouses, _ = selector_options(panel_for_selection)
+sel_wh = st.sidebar.selectbox("Warehouse", warehouses)
+sku_options = sorted(
+    panel_for_selection.loc[
+        panel_for_selection["warehouse_id"] == sel_wh, "sku_id"
+    ].dropna().unique().tolist()
 )
+sel_sku = st.sidebar.selectbox("SKU", ["Summary", *sku_options])
 
 default_target_sl = float(selected_policy_config.get("target_service_level", 0.98))
 default_stockout_p = float(selected_policy_config.get("stockout_penalty_multiplier", 10.0))
@@ -732,205 +959,32 @@ milp_time_limit = default_milp_time_limit
 target_service_level_for_solver: float | None = default_target_sl
 
 st.sidebar.markdown("---")
-if run_mode == "Fast mode (precomputed)":
-    if not SAVED_DEPLOYED_RECS_PATH.exists():
-        st.error(
-            f"Fast mode requires precomputed file not found: {SAVED_DEPLOYED_RECS_PATH}"
-        )
-        st.stop()
+if not SAVED_DEPLOYED_RECS_PATH.exists():
+    st.error(
+        f"Precomputed recommendations file not found: {SAVED_DEPLOYED_RECS_PATH}"
+    )
+    st.stop()
 
-    suggested_recs = (
-        load_saved_raw_recommendations()
-        if SAVED_RAW_RECS_PATH.exists()
-        else load_saved_deployed_recommendations()
-    )
-    deployed_recs = load_saved_deployed_recommendations()
-    st.sidebar.subheader("Precomputed Parameters")
-    st.sidebar.caption("Policy engine: Integrated MILP")
-    st.sidebar.caption(f"Service-level constraint: {'on' if target_service_level_for_solver is not None else 'off'}")
-    st.sidebar.caption(f"Target service level: {target_sl:.3f}")
-    st.sidebar.caption(f"Stockout penalty: {stockout_p:.1f}")
-    st.sidebar.caption(f"Holding rate/day: {hold_rate:.4f}")
-    st.sidebar.caption(f"Fixed transfer cost: {fixed_transfer_cost:.1f}")
-    st.sidebar.caption(f"Variable cost per ton-km: {variable_cost_km:.2f}")
-    st.sidebar.caption(f"Minimum transfer qty: {minimum_transfer_qty:.1f}")
-    st.sidebar.caption(f"Isolation penalty: {isolation_penalty:.2f}")
-    st.sidebar.caption(f"Lead-time normalizer days: {lead_time_normalizer_days:.1f}")
-    st.sidebar.caption(f"Distance normalizer km: {distance_normalizer_km:.1f}")
-    st.sidebar.caption(f"MILP horizon days: {milp_horizon_days}")
-    st.sidebar.caption(f"MILP time limit (sec): {milp_time_limit:.1f}")
-else:
-    st.sidebar.subheader("Advanced Parameters")
-    st.sidebar.caption(
-        f"Advanced mode runs live optimization and replay on the most recent {ADVANCED_MODE_HISTORY_DAYS} days."
-    )
-    enforce_service_constraint = st.sidebar.toggle(
-        "Enforce service-level constraint",
-        value=True,
-        key="adv_enforce_service_constraint",
-        help="When enabled, the MILP enforces fill-rate target with a strict constraint (with internal relaxed fallback).",
-    )
-    target_sl = st.sidebar.slider(
-        "Target service level",
-        min_value=0.90,
-        max_value=0.999,
-        step=0.005,
-        value=default_target_sl,
-        key="adv_target_service_level",
-        disabled=not enforce_service_constraint,
-    )
-    stockout_p = st.sidebar.slider(
-        "Stockout penalty",
-        min_value=1.0,
-        max_value=200.0,
-        step=1.0,
-        value=default_stockout_p,
-        key="adv_stockout_penalty",
-    )
-    hold_rate = st.sidebar.slider(
-        "Holding rate/day",
-        min_value=0.0005,
-        max_value=0.02,
-        step=0.0005,
-        value=default_hold_rate,
-        key="adv_holding_rate",
-    )
-    fixed_transfer_cost = st.sidebar.slider(
-        "Fixed transfer cost",
-        min_value=0.0,
-        max_value=20.0,
-        step=0.5,
-        value=default_fixed_transfer_cost,
-        key="adv_fixed_transfer_cost",
-    )
-    variable_cost_km = st.sidebar.slider(
-        "Variable cost per ton-km",
-        min_value=0.0,
-        max_value=2.0,
-        step=0.05,
-        value=default_variable_cost_km,
-        key="adv_variable_cost_km",
-    )
-    minimum_transfer_qty = st.sidebar.slider(
-        "Minimum transfer qty",
-        min_value=0.1,
-        max_value=20.0,
-        step=0.1,
-        value=default_minimum_transfer_qty,
-        key="adv_minimum_transfer_qty",
-    )
-    isolation_penalty = st.sidebar.slider(
-        "Isolation penalty",
-        min_value=0.0,
-        max_value=3.0,
-        step=0.1,
-        value=default_isolation_penalty,
-        key="adv_isolation_penalty",
-    )
-    lead_time_normalizer_days = st.sidebar.slider(
-        "Lead-time normalizer days",
-        min_value=0.5,
-        max_value=21.0,
-        step=0.5,
-        value=default_lead_time_normalizer_days,
-        key="adv_lead_time_normalizer_days",
-    )
-    distance_normalizer_km = st.sidebar.slider(
-        "Distance normalizer km",
-        min_value=10.0,
-        max_value=3000.0,
-        step=10.0,
-        value=default_distance_normalizer_km,
-        key="adv_distance_normalizer_km",
-    )
-    milp_horizon_days = st.sidebar.slider(
-        "MILP horizon days",
-        min_value=7,
-        max_value=120,
-        step=1,
-        value=default_milp_horizon_days,
-        key="adv_milp_horizon_days",
-    )
-    milp_time_limit = st.sidebar.slider(
-        "MILP time limit (sec)",
-        min_value=5.0,
-        max_value=120.0,
-        step=1.0,
-        value=default_milp_time_limit,
-        key="adv_milp_time_limit",
-    )
-    replay_n_jobs = default_replay_n_jobs
-
-    target_service_level_for_solver = target_sl if enforce_service_constraint else None
-    run_advanced = st.sidebar.button(
-        "Run Advanced Optimization",
-        type="primary",
-        use_container_width=True,
-    )
-
-    baseline_summary = compute_baseline_summary(
-        panel=data["panel"],
-        demand=advanced_mode_demand,
-        n_jobs=replay_n_jobs,
-    )
-
-    signature = (
-        target_service_level_for_solver,
-        round(float(stockout_p), 6),
-        round(float(hold_rate), 8),
-        round(float(fixed_transfer_cost), 6),
-        round(float(variable_cost_km), 6),
-        round(float(minimum_transfer_qty), 6),
-        round(float(isolation_penalty), 6),
-        round(float(lead_time_normalizer_days), 6),
-        round(float(distance_normalizer_km), 6),
-        int(milp_horizon_days),
-        round(float(milp_time_limit), 6),
-        int(replay_n_jobs),
-    )
-    has_cached_advanced = "advanced_deployed_recs" in st.session_state
-    has_cached_suggested = "advanced_suggested_recs" in st.session_state
-    cached_signature = st.session_state.get("advanced_signature")
-    signature_changed = cached_signature != signature
-    precomputed_available = SAVED_DEPLOYED_RECS_PATH.exists()
-
-    if run_advanced or (not has_cached_advanced and not precomputed_available):
-        with st.spinner("Running integrated MILP + replay validation..."):
-            suggested_recs, deployed_recs = compute_advanced_policy_outputs(
-                panel=data["panel"],
-                demand=advanced_mode_demand,
-                distances=data["distances"],
-                baseline_summary=baseline_summary,
-                target_service_level=target_service_level_for_solver,
-                stockout_penalty=stockout_p,
-                holding_rate=hold_rate,
-                fixed_transfer_cost=fixed_transfer_cost,
-                variable_cost_per_ton_km=variable_cost_km,
-                minimum_transfer_qty=minimum_transfer_qty,
-                isolation_penalty_weight=isolation_penalty,
-                lead_time_normalizer_days=lead_time_normalizer_days,
-                distance_normalizer_km=distance_normalizer_km,
-                milp_horizon_days=milp_horizon_days,
-                milp_time_limit_seconds=milp_time_limit,
-                n_jobs=replay_n_jobs,
-            )
-        st.session_state["advanced_suggested_recs"] = suggested_recs
-        st.session_state["advanced_deployed_recs"] = deployed_recs
-        st.session_state["advanced_signature"] = signature
-    elif has_cached_advanced and has_cached_suggested:
-        suggested_recs = st.session_state["advanced_suggested_recs"]
-        deployed_recs = st.session_state["advanced_deployed_recs"]
-        if signature_changed:
-            st.sidebar.warning("Parameters changed. Click 'Run Advanced Optimization' to recompute.")
-    else:
-        suggested_recs = (
-            load_saved_raw_recommendations()
-            if SAVED_RAW_RECS_PATH.exists()
-            else load_saved_deployed_recommendations()
-        )
-        deployed_recs = load_saved_deployed_recommendations()
-        st.sidebar.info("Showing fast precomputed results. Click 'Run Advanced Optimization' to apply current sliders.")
-    active_demand = advanced_mode_demand
+suggested_recs = (
+    load_saved_raw_recommendations()
+    if SAVED_RAW_RECS_PATH.exists()
+    else load_saved_deployed_recommendations()
+)
+deployed_recs = load_saved_deployed_recommendations()
+st.sidebar.subheader("Computed Parameters")
+st.sidebar.caption("Policy engine: Integrated MILP")
+st.sidebar.caption(f"Service-level constraint: {'on' if target_service_level_for_solver is not None else 'off'}")
+st.sidebar.caption(f"Target service level: {target_sl:.3f}")
+st.sidebar.caption(f"Stockout penalty: {stockout_p:.1f}")
+st.sidebar.caption(f"Holding rate/day: {hold_rate:.4f}")
+st.sidebar.caption(f"Fixed transfer cost: {fixed_transfer_cost:.1f}")
+st.sidebar.caption(f"Variable cost per ton-km: {variable_cost_km:.2f}")
+st.sidebar.caption(f"Minimum transfer qty: {minimum_transfer_qty:.1f}")
+st.sidebar.caption(f"Isolation penalty: {isolation_penalty:.2f}")
+st.sidebar.caption(f"Lead-time normalizer days: {lead_time_normalizer_days:.1f}")
+st.sidebar.caption(f"Distance normalizer km: {distance_normalizer_km:.1f}")
+st.sidebar.caption(f"MILP horizon days: {milp_horizon_days}")
+st.sidebar.caption(f"MILP time limit (sec): {milp_time_limit:.1f}")
 
 full_panel_suggested = data["panel"].merge(
     suggested_recs,
@@ -948,233 +1002,302 @@ if full_panel_suggested.empty or full_panel_deployed.empty:
     st.error("No recommendation pairs found after merging selected mode output with policy inputs.")
     st.stop()
 
-st.sidebar.markdown("---")
-st.sidebar.subheader("Pair Selection")
-warehouses, _ = selector_options(full_panel_suggested)
-sel_wh = st.sidebar.selectbox("Warehouse", warehouses)
-sku_options = sorted(
-    full_panel_suggested.loc[
-        full_panel_suggested["warehouse_id"] == sel_wh, "sku_id"
-    ].dropna().unique().tolist()
-)
-sel_sku = st.sidebar.selectbox("SKU", sku_options)
-
-suggested_row = full_panel_suggested.loc[
-    (full_panel_suggested["warehouse_id"] == sel_wh) & (full_panel_suggested["sku_id"] == sel_sku)
-].iloc[0].copy()
-deployed_row = full_panel_deployed.loc[
-    (full_panel_deployed["warehouse_id"] == sel_wh) & (full_panel_deployed["sku_id"] == sel_sku)
-].iloc[0].copy()
-
-pair_history = active_demand.loc[
-    (active_demand["warehouse_id"] == sel_wh) & (active_demand["sku_id"] == sel_sku)
-].copy()
-if pair_history.empty:
-    st.warning("No historical records available for this warehouse-SKU pair.")
-    st.stop()
-
-pair_history = pair_history.sort_values("day_index").copy()
-
-rec_pol_df = build_policy_frame(
-    suggested_row,
-    "recommended_reorder_point_units",
-    "recommended_safety_stock_units",
-    prod=_row_float(suggested_row, "recommended_production_rate_per_day", np.nan),
-)
-base_pol_df = build_policy_frame(
-    suggested_row,
-    "reorder_point_units",
-    "safety_stock_units",
-)
-
-rec_sim = simulate_inventory_path(
-    pair_history,
-    rec_pol_df,
-)
-base_sim = simulate_inventory_path(
-    pair_history,
-    base_pol_df,
-)
-rk = summarize_simulation_kpis(rec_sim, pair_history)
-bk = summarize_simulation_kpis(base_sim, pair_history)
-keep_baseline_policy = str(_row_scalar(deployed_row, "deployment_status", "accepted")) == "baseline_retained"
-deployed_policy_row = deployed_row if not deployed_row.empty else suggested_row
-deployed_rop = _row_float(
-    deployed_policy_row,
-    "recommended_reorder_point_units",
-    _row_float(deployed_policy_row, "reorder_point_units", 0.0),
-)
-deployed_ss = _row_float(
-    deployed_policy_row,
-    "recommended_safety_stock_units",
-    _row_float(deployed_policy_row, "safety_stock_units", 0.0),
-)
-deployed_prod_rate = _row_float(
-    deployed_policy_row,
-    "recommended_production_rate_per_day",
-    _row_float(
-        deployed_policy_row,
-        "production_rate_per_day",
-        _row_float(deployed_policy_row, "avg_production_qty", 0.0),
-    ),
-)
-unit_cost = _row_float(suggested_row, "unit_cost_eur", 0.0)
-unit_weight_kg = _row_float(suggested_row, "unit_weight_kg", 0.0)
-baseline_distance_km = _row_float(suggested_row, "inbound_distance_km_median", 0.0)
-baseline_isolation = max(_row_float(suggested_row, "baseline_warehouse_isolation_factor", 1.0), 1.0)
-suggested_isolation = max(
-    _row_float(suggested_row, "recommended_warehouse_isolation_factor", baseline_isolation),
-    1.0,
-)
-baseline_replay_costs = compute_replay_cost_components(
-    base_sim,
-    unit_cost_eur=unit_cost,
-    unit_weight_kg=unit_weight_kg,
-    stockout_penalty_multiplier=float(stockout_p),
-    holding_rate_per_day=float(hold_rate),
-    fixed_transfer_cost=float(fixed_transfer_cost),
-    variable_cost_per_ton_km=float(variable_cost_km),
-    distance_km=baseline_distance_km,
-    isolation_factor=baseline_isolation,
-)
-suggested_replay_costs = compute_replay_cost_components(
-    rec_sim,
-    unit_cost_eur=unit_cost,
-    unit_weight_kg=unit_weight_kg,
-    stockout_penalty_multiplier=float(stockout_p),
-    holding_rate_per_day=float(hold_rate),
-    fixed_transfer_cost=float(fixed_transfer_cost),
-    variable_cost_per_ton_km=float(variable_cost_km),
-    distance_km=baseline_distance_km,
-    isolation_factor=suggested_isolation,
-)
-
 # --- MAIN DASHBOARD LAYOUT ---
 
 st.title("Inventory Policy Explorer")
-status_label = "Baseline Retained" if keep_baseline_policy else "Recommended Policy Accepted"
-status_color = "#7C3AED" if keep_baseline_policy else "#15803D"
-st.markdown(
-    (
-        f"<div style='margin-bottom:0.6rem;'>"
-        f"<div style='font-size:1.8rem;font-weight:700;color:#303245;'>"
-        f"Warehouse {sel_wh}, Product {sel_sku} "
-        f"<span style='color:{status_color};font-weight:800;'>&ndash; {status_label}</span>"
-        f"</div>"
-        f"</div>"
-    ),
-    unsafe_allow_html=True,
-)
+summary_view = str(sel_sku) == "Summary"
+if summary_view:
+    if SAVED_WAREHOUSE_SUMMARY_PATH.exists() and SAVED_WAREHOUSE_TOP_PAIRS_PATH.exists():
+        warehouse_summary_df = load_saved_warehouse_summary()
+        warehouse_top_pairs_df = load_saved_warehouse_top_pairs()
+        selected_summary = warehouse_summary_df.loc[
+            warehouse_summary_df["warehouse_id"].astype(str) == str(sel_wh)
+        ].copy()
+        selected_top_pairs = warehouse_top_pairs_df.loc[
+            warehouse_top_pairs_df["warehouse_id"].astype(str) == str(sel_wh)
+        ].copy()
+        if not selected_summary.empty:
+            summary_row = selected_summary.iloc[0]
+            warehouse_summary = {
+                "active_pairs": int(_row_float(summary_row, "active_pairs", 0.0)),
+                "accepted_pairs": int(_row_float(summary_row, "accepted_pairs", 0.0)),
+                "retained_pairs": int(_row_float(summary_row, "retained_pairs", 0.0)),
+                "acceptance_rate": _row_float(summary_row, "acceptance_rate", 0.0),
+                "baseline_replay_total": _row_float(summary_row, "baseline_replay_total", 0.0),
+                "deployed_replay_total": _row_float(summary_row, "deployed_replay_total", 0.0),
+                "baseline_proxy_total": _row_float(summary_row, "baseline_proxy_total", 0.0),
+                "deployed_proxy_total": _row_float(summary_row, "deployed_proxy_total", 0.0),
+                "baseline_replay_components": {
+                    "service": _row_float(summary_row, "baseline_replay_service_cost", 0.0),
+                    "holding": _row_float(summary_row, "baseline_replay_holding_cost", 0.0),
+                    "redistribution": _row_float(summary_row, "baseline_replay_redistribution_cost", 0.0),
+                },
+                "deployed_replay_components": {
+                    "service": _row_float(summary_row, "deployed_replay_service_cost", 0.0),
+                    "holding": _row_float(summary_row, "deployed_replay_holding_cost", 0.0),
+                    "redistribution": _row_float(summary_row, "deployed_replay_redistribution_cost", 0.0),
+                },
+                "baseline_proxy_components": {
+                    "service": _row_float(summary_row, "baseline_proxy_service_cost", 0.0),
+                    "holding": _row_float(summary_row, "baseline_proxy_holding_cost", 0.0),
+                    "redistribution": _row_float(summary_row, "baseline_proxy_redistribution_cost", 0.0),
+                },
+                "deployed_proxy_components": {
+                    "service": _row_float(summary_row, "deployed_proxy_service_cost", 0.0),
+                    "holding": _row_float(summary_row, "deployed_proxy_holding_cost", 0.0),
+                    "redistribution": _row_float(summary_row, "deployed_proxy_redistribution_cost", 0.0),
+                },
+                "top_pairs": selected_top_pairs,
+            }
+        else:
+            warehouse_summary = compute_warehouse_summary(
+                sel_wh,
+                full_panel_suggested,
+                full_panel_deployed,
+                active_demand,
+                stockout_penalty_multiplier=float(stockout_p),
+                holding_rate_per_day=float(hold_rate),
+                fixed_transfer_cost=float(fixed_transfer_cost),
+                variable_cost_per_ton_km=float(variable_cost_km),
+            )
+    else:
+        warehouse_summary = compute_warehouse_summary(
+            sel_wh,
+            full_panel_suggested,
+            full_panel_deployed,
+            active_demand,
+            stockout_penalty_multiplier=float(stockout_p),
+            holding_rate_per_day=float(hold_rate),
+            fixed_transfer_cost=float(fixed_transfer_cost),
+            variable_cost_per_ton_km=float(variable_cost_km),
+        )
+    display_warehouse_summary(sel_wh, warehouse_summary)
+else:
+    suggested_row = full_panel_suggested.loc[
+        (full_panel_suggested["warehouse_id"] == sel_wh) & (full_panel_suggested["sku_id"] == sel_sku)
+    ].iloc[0].copy()
+    deployed_row = full_panel_deployed.loc[
+        (full_panel_deployed["warehouse_id"] == sel_wh) & (full_panel_deployed["sku_id"] == sel_sku)
+    ].iloc[0].copy()
 
+    pair_history = active_demand.loc[
+        (active_demand["warehouse_id"] == sel_wh) & (active_demand["sku_id"] == sel_sku)
+    ].copy()
+    if pair_history.empty:
+        st.warning("No historical records available for this warehouse-SKU pair.")
+        st.stop()
 
-# SECTION 1: IMPACT & COSTS
-display_savings_dashboard(
-    suggested_row,
-    baseline_replay_cost=baseline_replay_costs["total"],
-    suggested_replay_cost=suggested_replay_costs["total"],
-)
-st.plotly_chart(
-    plot_cost_breakdown(suggested_row),
-    width="stretch",
-)
-st.divider()
+    pair_history = pair_history.sort_values("day_index").copy()
 
-# SECTION 2: POLICY COMPARISON
-display_suggested_policy(suggested_row)
-col_p1, col_p2 = st.columns(2)
-with col_p1:
-    st.plotly_chart(
-        plot_policy_comparison(
-            _row_float(suggested_row, "safety_stock_units", 0.0),
-            _row_float(suggested_row, "recommended_safety_stock_units", 0.0),
-            "Safety Stock (SS) Target",
+    rec_pol_df = build_policy_frame(
+        suggested_row,
+        "recommended_reorder_point_units",
+        "recommended_safety_stock_units",
+        prod=_row_float(suggested_row, "recommended_production_rate_per_day", np.nan),
+    )
+    base_pol_df = build_policy_frame(
+        suggested_row,
+        "reorder_point_units",
+        "safety_stock_units",
+    )
+
+    rec_sim = simulate_inventory_path(
+        pair_history,
+        rec_pol_df,
+    )
+    base_sim = simulate_inventory_path(
+        pair_history,
+        base_pol_df,
+    )
+    rk = summarize_simulation_kpis(rec_sim, pair_history)
+    bk = summarize_simulation_kpis(base_sim, pair_history)
+    keep_baseline_policy = str(_row_scalar(deployed_row, "deployment_status", "accepted")) == "baseline_retained"
+    deployed_policy_row = deployed_row if not deployed_row.empty else suggested_row
+    deployed_rop = _row_float(
+        deployed_policy_row,
+        "recommended_reorder_point_units",
+        _row_float(deployed_policy_row, "reorder_point_units", 0.0),
+    )
+    deployed_ss = _row_float(
+        deployed_policy_row,
+        "recommended_safety_stock_units",
+        _row_float(deployed_policy_row, "safety_stock_units", 0.0),
+    )
+    deployed_prod_rate = _row_float(
+        deployed_policy_row,
+        "recommended_production_rate_per_day",
+        _row_float(
+            deployed_policy_row,
+            "production_rate_per_day",
+            _row_float(deployed_policy_row, "avg_production_qty", 0.0),
         ),
+    )
+    unit_cost = _row_float(suggested_row, "unit_cost_eur", 0.0)
+    unit_weight_kg = _row_float(suggested_row, "unit_weight_kg", 0.0)
+    baseline_distance_km = _row_float(suggested_row, "inbound_distance_km_median", 0.0)
+    baseline_isolation = max(_row_float(suggested_row, "baseline_warehouse_isolation_factor", 1.0), 1.0)
+    suggested_isolation = max(
+        _row_float(suggested_row, "recommended_warehouse_isolation_factor", baseline_isolation),
+        1.0,
+    )
+    baseline_replay_costs = compute_replay_cost_components(
+        base_sim,
+        unit_cost_eur=unit_cost,
+        unit_weight_kg=unit_weight_kg,
+        stockout_penalty_multiplier=float(stockout_p),
+        holding_rate_per_day=float(hold_rate),
+        fixed_transfer_cost=float(fixed_transfer_cost),
+        variable_cost_per_ton_km=float(variable_cost_km),
+        distance_km=baseline_distance_km,
+        isolation_factor=baseline_isolation,
+    )
+    suggested_replay_costs = compute_replay_cost_components(
+        rec_sim,
+        unit_cost_eur=unit_cost,
+        unit_weight_kg=unit_weight_kg,
+        stockout_penalty_multiplier=float(stockout_p),
+        holding_rate_per_day=float(hold_rate),
+        fixed_transfer_cost=float(fixed_transfer_cost),
+        variable_cost_per_ton_km=float(variable_cost_km),
+        distance_km=baseline_distance_km,
+        isolation_factor=suggested_isolation,
+    )
+
+    status_label = "Baseline Retained" if keep_baseline_policy else "Recommended Policy Accepted"
+    status_color = "#7C3AED" if keep_baseline_policy else "#15803D"
+    st.markdown(
+        (
+            f"<div style='margin-bottom:0.6rem;'>"
+            f"<div style='font-size:1.8rem;font-weight:700;color:#303245;'>"
+            f"Warehouse {sel_wh}, Product {sel_sku} "
+            f"<span style='color:{status_color};font-weight:800;'>&ndash; {status_label}</span>"
+            f"</div>"
+            f"</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+
+    # SECTION 1: IMPACT & COSTS
+    display_savings_dashboard(
+        suggested_row,
+        baseline_replay_cost=baseline_replay_costs["total"],
+        suggested_replay_cost=suggested_replay_costs["total"],
+    )
+    st.plotly_chart(
+        plot_cost_breakdown(suggested_row),
         width="stretch",
     )
-with col_p2:
-    st.plotly_chart(
-        plot_policy_comparison(
-            _row_float(suggested_row, "reorder_point_units", 0.0),
-            _row_float(suggested_row, "recommended_reorder_point_units", 0.0),
-            "Reorder Point (ROP) Trigger",
-        ),
-        width="stretch",
+    st.divider()
+
+    # SECTION 2: POLICY COMPARISON
+    display_suggested_policy(suggested_row)
+    baseline_prod = _row_float(
+        suggested_row,
+        "production_rate_per_day",
+        _row_float(suggested_row, "avg_production_qty", 0.0),
+    )
+    suggested_prod = _row_float(suggested_row, "recommended_production_rate_per_day", 0.0)
+    col_p1, col_p2, col_p3 = st.columns(3)
+    with col_p1:
+        st.plotly_chart(
+            plot_policy_comparison(
+                _row_float(suggested_row, "safety_stock_units", 0.0),
+                _row_float(suggested_row, "recommended_safety_stock_units", 0.0),
+                "Safety Stock (SS) Target",
+            ),
+            width="stretch",
+        )
+    with col_p2:
+        st.plotly_chart(
+            plot_policy_comparison(
+                _row_float(suggested_row, "reorder_point_units", 0.0),
+                _row_float(suggested_row, "recommended_reorder_point_units", 0.0),
+                "Reorder Point (ROP) Trigger",
+            ),
+            width="stretch",
+        )
+    with col_p3:
+        st.plotly_chart(
+            plot_policy_comparison(
+                baseline_prod,
+                suggested_prod,
+                "Production Rate (Average)",
+            ),
+            width="stretch",
+        )
+
+    st.divider()
+
+    # SECTION 3: REPLAY PROOF
+    st.subheader("3. Replay Comparison")
+    st.caption("Baseline and suggested policy replayed on the same historical demand, side by side.")
+
+    m_col = st.columns(4)
+    m_col[0].metric(
+        "Suggested Replay Stockouts",
+        f"{rk['stockout_days']:.0f} days",
+        delta=f"{rk['stockout_days']-bk['stockout_days']:.0f}",
+        delta_color="inverse",
+        help="Number of historical days in the replay where demand was positive and simulated inventory was exhausted.",
+    )
+    m_col[1].metric(
+        "Suggested Replay Unmet Qty",
+        f"{rk['total_unmet_qty']:.1f}",
+        delta=f"{rk['total_unmet_qty']-bk['total_unmet_qty']:.1f}",
+        delta_color="inverse",
+        help="Total quantity of demand that the replayed suggested policy could not serve over the historical horizon.",
+    )
+    m_col[2].metric(
+        "Suggested Replay Avg Stock",
+        f"{rk['avg_inventory']:.1f}",
+        delta=f"{rk['avg_inventory']-bk['avg_inventory']:.1f}",
+        delta_color="off",
+        help="Average simulated on-hand inventory across the historical replay horizon.",
+    )
+    m_col[3].metric(
+        "Suggested Replay Fill Rate",
+        f"{rk['fill_rate']:.2%}",
+        delta=f"{rk['fill_rate']-bk['fill_rate']:.2%}",
+        help="Share of historical demand served by the replayed suggested policy. Higher is better.",
     )
 
-st.divider()
+    if keep_baseline_policy:
+        st.caption("The suggested policy is not deployed for this pair because replay service was worse than baseline.")
+    elif (
+        (rk["fill_rate"] - bk["fill_rate"]) >= 0
+        and (rk["stockout_days"] - bk["stockout_days"]) <= 0
+        and (rk["total_unmet_qty"] - bk["total_unmet_qty"]) <= 0
+        and (rk["avg_inventory"] - bk["avg_inventory"]) < 0
+    ):
+        st.success(
+            "Suggested policy is efficient for this pair: service is maintained/improved with lower average stock."
+        )
 
-# SECTION 3: REPLAY PROOF
-st.subheader("3. Replay Comparison")
-st.caption("Baseline and suggested policy replayed on the same historical demand, side by side.")
+    sim_c1, sim_c2 = st.columns(2)
+    with sim_c1:
+        st.plotly_chart(
+            plot_inventory_replay(
+                base_sim,
+                pair_history,
+                _row_float(suggested_row, "reorder_point_units", 0.0),
+                _row_float(suggested_row, "safety_stock_units", 0.0),
+                "Baseline Policy Replay (Simulated)",
+            ),
+            width="stretch",
+        )
+    with sim_c2:
+        st.plotly_chart(
+            plot_inventory_replay(
+                rec_sim,
+                pair_history,
+                _row_float(suggested_row, "recommended_reorder_point_units", 0.0),
+                _row_float(suggested_row, "recommended_safety_stock_units", 0.0),
+                "Suggested Policy Replay (Simulated)",
+            ),
+            width="stretch",
+        )
 
-m_col = st.columns(4)
-m_col[0].metric(
-    "Suggested Replay Stockouts",
-    f"{rk['stockout_days']:.0f} days",
-    delta=f"{rk['stockout_days']-bk['stockout_days']:.0f}",
-    delta_color="inverse",
-    help="Number of historical days in the replay where demand was positive and simulated inventory was exhausted.",
-)
-m_col[1].metric(
-    "Suggested Replay Unmet Qty",
-    f"{rk['total_unmet_qty']:.1f}",
-    delta=f"{rk['total_unmet_qty']-bk['total_unmet_qty']:.1f}",
-    delta_color="inverse",
-    help="Total quantity of demand that the replayed suggested policy could not serve over the historical horizon.",
-)
-m_col[2].metric(
-    "Suggested Replay Avg Stock",
-    f"{rk['avg_inventory']:.1f}",
-    delta=f"{rk['avg_inventory']-bk['avg_inventory']:.1f}",
-    delta_color="off",
-    help="Average simulated on-hand inventory across the historical replay horizon.",
-)
-m_col[3].metric(
-    "Suggested Replay Fill Rate",
-    f"{rk['fill_rate']:.2%}",
-    delta=f"{rk['fill_rate']-bk['fill_rate']:.2%}",
-    help="Share of historical demand served by the replayed suggested policy. Higher is better.",
-)
-
-if keep_baseline_policy:
-    st.caption("The suggested policy is not deployed for this pair because replay service was worse than baseline.")
-elif (
-    (rk["fill_rate"] - bk["fill_rate"]) >= 0
-    and (rk["stockout_days"] - bk["stockout_days"]) <= 0
-    and (rk["total_unmet_qty"] - bk["total_unmet_qty"]) <= 0
-    and (rk["avg_inventory"] - bk["avg_inventory"]) < 0
-):
-    st.success(
-        "Suggested policy is efficient for this pair: service is maintained/improved with lower average stock."
-    )
-
-sim_c1, sim_c2 = st.columns(2)
-with sim_c1:
-    st.plotly_chart(
-        plot_inventory_replay(
-            base_sim,
-            pair_history,
-            _row_float(suggested_row, "reorder_point_units", 0.0),
-            _row_float(suggested_row, "safety_stock_units", 0.0),
-            "Baseline Policy Replay (Simulated)",
-        ),
-        width="stretch",
-    )
-with sim_c2:
-    st.plotly_chart(
-        plot_inventory_replay(
-            rec_sim,
-            pair_history,
-            _row_float(suggested_row, "recommended_reorder_point_units", 0.0),
-            _row_float(suggested_row, "recommended_safety_stock_units", 0.0),
-            "Suggested Policy Replay (Simulated)",
-        ),
-        width="stretch",
-    )
-
-st.divider()
-
-if not keep_baseline_policy:
+    st.divider()
 
     # SECTION 4: SOURCING RECOMMENDATIONS
     st.subheader("4. Sourcing Recommendation by Warehouse-Product")
@@ -1206,113 +1329,120 @@ if not keep_baseline_policy:
 
     st.divider()
 
-# SECTION 5: MONTE CARLO RISK & SCENARIO ANALYSIS
-st.subheader("5. Quantifying Uncertainty: Stress Test & Confidence Intervals")
-st.caption(
-    "Monte Carlo forecast of future inventory uncertainty for the displayed deployed policy."
-)
-
-mc_history = pd.to_numeric(pair_history["demand_qty"], errors="coerce").dropna().clip(lower=0.0)
-mc_history_values = mc_history.to_numpy(dtype=float)
-mc_history_days = int(mc_history.size)
-mc_history_mean = (
-    float(mc_history.mean())
-    if mc_history_days > 0
-    else _row_float(deployed_policy_row, "avg_demand_qty", 0.0)
-)
-mc_history_std = float(mc_history.std(ddof=0)) if mc_history_days > 1 else 0.0
-mc_start_inventory = _latest_observed_inventory(pair_history, deployed_ss)
-selected_sampling_method = "bootstrap" if mc_history_days > 0 else "normal"
-resolved_sampling_label = (
-    f"Historical bootstrap over {mc_history_days} days"
-    if selected_sampling_method == "bootstrap"
-    else "Normal approximation"
-)
-
-mc_c1, mc_c2 = st.columns([1, 3])
-
-with mc_c1:
-    st.markdown("**Inputs**")
-    mc_days = st.slider("Forecast Horizon (Days)", 7, 30, 21)
-    demand_shock = st.slider(
-        "Demand Shock Scenario (%)",
-        -30,
-        50,
-        0,
-        step=5,
-        help="Increase or decrease the sampled demand before simulating future stock.",
-    ) / 100.0
-
+    # SECTION 5: MONTE CARLO RISK & SCENARIO ANALYSIS
+    st.subheader("5. Quantifying Uncertainty: Stress Test & Confidence Intervals")
     st.caption(
-        f"Start stock: {mc_start_inventory:.1f} units\n\n"
-        f"Lead time: {_row_float(deployed_policy_row, 'inbound_lead_time_days_median', 1.0):.1f} days"
+        "Monte Carlo forecast of future inventory uncertainty for the displayed deployed policy."
     )
 
-mc_result = compute_monte_carlo_forecast(
-    demand_history=tuple(float(v) for v in mc_history_values.tolist()),
-    avg_demand=mc_history_mean,
-    std_dev=mc_history_std,
-    reorder_point_units=deployed_rop,
-    safety_stock_units=deployed_ss,
-    lead_time_days=_row_float(deployed_policy_row, "inbound_lead_time_days_median", 1.0),
-    horizon_days=mc_days,
-    iterations=1000,
-    random_seed=42,
-    sampling_method=selected_sampling_method,
-    block_size=1,
-    starting_inventory=mc_start_inventory,
-    production_rate_per_day=deployed_prod_rate,
-    demand_multiplier=(1.0 + demand_shock),
-)
-
-mc_summary = mc_result["daily_summary"]
-mc_x_axis, mc_x_title = _build_future_axis(pair_history, mc_days)
-
-with mc_c2:
-    metric_cols = st.columns(3)
-    metric_cols[0].metric(
-        "Horizon Stockout Risk",
-        f"{mc_result['stockout_probability']:.1%}",
-        delta=f"Shock {demand_shock * 100:+.0f}%",
-        delta_color="off",
-        help="Probability that at least one stockout occurs anywhere in the simulated forecast horizon.",
+    mc_history = pd.to_numeric(pair_history["demand_qty"], errors="coerce").dropna().clip(lower=0.0)
+    mc_history_values = mc_history.to_numpy(dtype=float)
+    mc_history_days = int(mc_history.size)
+    mc_history_mean = (
+        float(mc_history.mean())
+        if mc_history_days > 0
+        else _row_float(deployed_policy_row, "avg_demand_qty", 0.0)
     )
-    metric_cols[1].metric(
-        "Expected Fill Rate",
-        f"{mc_result['fill_rate_mean']:.1%}",
-        help="Average simulated share of future demand served across all Monte Carlo paths.",
-    )
-    metric_cols[2].metric(
-        "Expected Unmet Qty",
-        f"{mc_result['expected_unmet_qty']:.1f}",
-        help="Average total unmet demand over the forecast horizon.",
+    mc_history_std = float(mc_history.std(ddof=0)) if mc_history_days > 1 else 0.0
+    mc_start_inventory = _latest_observed_inventory(pair_history, deployed_ss)
+    selected_sampling_method = "bootstrap" if mc_history_days > 0 else "normal"
+    resolved_sampling_label = (
+        f"Historical bootstrap over {mc_history_days} days"
+        if selected_sampling_method == "bootstrap"
+        else "Normal approximation"
     )
 
-    st.caption(f"Demand model: {resolved_sampling_label}.")
+    mc_c1, mc_c2 = st.columns([1, 3])
 
-    if mc_result["stockout_probability"] >= 0.25:
-        st.error("High risk: the deployed policy frequently runs out of stock under simulated demand paths.")
-    elif mc_result["stockout_probability"] >= 0.10:
-        st.warning("Moderate risk: stockouts are plausible in this horizon. Review the safety stock and lead-time exposure.")
-    else:
-        st.success("Contained risk: the deployed policy absorbs most sampled demand paths in this horizon.")
+    with mc_c1:
+        st.markdown("**Inputs**")
+        mc_days = st.slider("Forecast Horizon (Days)", 7, 30, 21)
+        demand_shock = st.slider(
+            "Demand Shock Scenario (%)",
+            -30,
+            50,
+            0,
+            step=5,
+            help="Increase or decrease the sampled demand before simulating future stock.",
+        ) / 100.0
 
-    inventory_fig = plot_monte_carlo_inventory_forecast(
-        mc_summary,
-        mc_x_axis,
+        st.caption(
+            f"Start stock: {mc_start_inventory:.1f} units\n\n"
+            f"Lead time: {_row_float(deployed_policy_row, 'inbound_lead_time_days_median', 1.0):.1f} days"
+        )
+
+    mc_result = compute_monte_carlo_forecast(
+        demand_history=tuple(float(v) for v in mc_history_values.tolist()),
+        avg_demand=mc_history_mean,
+        std_dev=mc_history_std,
         reorder_point_units=deployed_rop,
-        title="Projected Inventory Uncertainty",
+        safety_stock_units=deployed_ss,
+        lead_time_days=_row_float(deployed_policy_row, "inbound_lead_time_days_median", 1.0),
+        horizon_days=mc_days,
+        iterations=1000,
+        random_seed=42,
+        sampling_method=selected_sampling_method,
+        block_size=1,
+        starting_inventory=mc_start_inventory,
+        production_rate_per_day=deployed_prod_rate,
+        demand_multiplier=(1.0 + demand_shock),
     )
-    inventory_fig.update_xaxes(title_text=mc_x_title)
-    st.plotly_chart(inventory_fig, width="stretch")
-    st.caption("Green band = 80% interval. Green line = median projected inventory.")
 
-    st.divider()
+    mc_summary = mc_result["daily_summary"]
+    mc_x_axis, mc_x_title = _build_future_axis(pair_history, mc_days)
+
+    with mc_c2:
+        metric_cols = st.columns(3)
+        metric_cols[0].metric(
+            "Horizon Stockout Risk",
+            f"{mc_result['stockout_probability']:.1%}",
+            delta=f"Shock {demand_shock * 100:+.0f}%",
+            delta_color="off",
+            help="Probability that at least one stockout occurs anywhere in the simulated forecast horizon.",
+        )
+        metric_cols[1].metric(
+            "Expected Fill Rate",
+            f"{mc_result['fill_rate_mean']:.1%}",
+            help="Average simulated share of future demand served across all Monte Carlo paths.",
+        )
+        metric_cols[2].metric(
+            "Expected Unmet Qty",
+            f"{mc_result['expected_unmet_qty']:.1f}",
+            help="Average total unmet demand over the forecast horizon.",
+        )
+
+        st.caption(f"Demand model: {resolved_sampling_label}.")
+
+        if mc_result["stockout_probability"] >= 0.25:
+            st.error("High risk: the deployed policy frequently runs out of stock under simulated demand paths.")
+        elif mc_result["stockout_probability"] >= 0.10:
+            st.warning("Moderate risk: stockouts are plausible in this horizon. Review the safety stock and lead-time exposure.")
+        else:
+            st.success("Contained risk: the deployed policy absorbs most sampled demand paths in this horizon.")
+
+        inventory_fig = plot_monte_carlo_inventory_forecast(
+            mc_summary,
+            mc_x_axis,
+            reorder_point_units=deployed_rop,
+            title="Projected Inventory Uncertainty",
+        )
+        inventory_fig.update_xaxes(title_text=mc_x_title)
+        st.plotly_chart(inventory_fig, width="stretch")
+        st.caption("Green band = 80% interval. Green line = median projected inventory.")
+
+        st.divider()
 
 artifact_version_info = load_artifact_version_info()
 canonical_artifacts = artifact_version_info.loc[
     artifact_version_info["artifact"].isin(
-        ["raw_recommendations", "deployed_recommendations", "backtest_comparison", "selected_config"]
+        [
+            "raw_recommendations",
+            "deployed_recommendations",
+            "backtest_comparison",
+            "warehouse_summary",
+            "warehouse_top_pairs",
+            "selected_config",
+        ]
     )
     & artifact_version_info["exists"]
 ].copy()
