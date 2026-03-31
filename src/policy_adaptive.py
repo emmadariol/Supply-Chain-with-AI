@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from logging import config
 import os
 from concurrent.futures import ProcessPoolExecutor
 from concurrent.futures.process import BrokenProcessPool
@@ -37,6 +38,8 @@ class IntegratedMILPConfig:
     horizon_days: int = 28
     solver_names: tuple[str, ...] = ("SCIP", "CBC_MIXED_INTEGER_PROGRAMMING")
     time_limit_seconds: float = 20.0
+    mip_relative_gap: float = 0.01
+    random_seed: int = 42
 
 
 class IntegratedMILPSolveError(RuntimeError):
@@ -705,6 +708,15 @@ def _create_mip_solver(pywraplp, config: IntegratedMILPConfig):
             continue
         if config.time_limit_seconds > 0:
             solver.SetTimeLimit(int(config.time_limit_seconds * 1000))
+
+        seed = config.random_seed
+        if "SCIP" in solver_name:
+            # Parametro SCIP per il seed casuale
+            solver.SetSolverSpecificParametersAsString(f"randomization/randomseedshift = {seed}")
+        elif "CBC" in solver_name:
+            # Parametri CBC per il seed (randomC e randomS)
+            solver.SetSolverSpecificParametersAsString(f"randomC = {seed}; randomS = {seed}")
+
         return solver
     return None
 

@@ -5,11 +5,17 @@ import os
 import sys
 from pathlib import Path
 
+import random
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.figure_factory as ff
 import streamlit as st
+
+# --- GLOBAL SETTINGS ---
+random.seed(42)
+np.random.seed(42)
+
 
 # --- SYSTEM PATH SETUP ---
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -39,6 +45,8 @@ DEFAULT_PRECOMPUTED_MILP_CONFIG = {
     "distance_normalizer_km": 400.0,
     "milp_horizon_days": 28,
     "milp_time_limit_seconds": 20.0,
+    "milp_relative_gap": 0.01,
+    "random_seed": 42,
 }
 
 # --- PROJECT IMPORTS ---
