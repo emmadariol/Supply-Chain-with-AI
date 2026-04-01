@@ -1,0 +1,10 @@
+# .dockerignore
+.venv
+__pycache__
+*.pyc
+.git
+.gitignore
+data/*.parquet
+outputs/tables/*.parquet
+.pytest_cache
+.ipynb_checkpoints
