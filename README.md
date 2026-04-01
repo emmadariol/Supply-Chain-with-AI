@@ -110,6 +110,9 @@ This makes the project suitable both for technical review and for business-facin
 .
 ├── README.md
 ├── requirements.txt
+├── Dockerfile
+├── docker-compose.yml
+├── docker-entrypoint.sh
 ├── app/
 │   └── streamlit_app.py
 ├── data/
@@ -157,12 +160,31 @@ The project can materialize reusable artifacts under `outputs/tables/`, includin
 
 - `daily_demand_clean.parquet`
 - `pair_level_panel.parquet`
+- `integrated_milp_recommendations.parquet`
 - `integrated_milp_deployed_recommendations.parquet`
+- `integrated_milp_backtest_comparison.parquet`
 - `integrated_milp_warehouse_summary.parquet`
 - `integrated_milp_warehouse_top_pairs.parquet`
 - `integrated_milp_selected_config.json`
+- `preprocessing_scope.json`
 
 These artifacts support fast iteration and demo-ready execution.
+
+## Required App Artifacts
+
+The Streamlit app and Docker entrypoint expect the following files under `outputs/tables/`:
+
+- `daily_demand_clean.parquet`
+- `pair_level_panel.parquet`
+- `integrated_milp_recommendations.parquet`
+- `integrated_milp_deployed_recommendations.parquet`
+- `integrated_milp_backtest_comparison.parquet`
+- `integrated_milp_warehouse_summary.parquet`
+- `integrated_milp_warehouse_top_pairs.parquet`
+- `integrated_milp_selected_config.json`
+- `preprocessing_scope.json`
+
+If one or more of these artifacts are missing, the Docker entrypoint automatically runs the full pipeline before launching Streamlit.
 
 ## Quick Start
 
@@ -181,6 +203,53 @@ Runtime note:
 
 - Ensure datasets are manually available in `data/` before execution.
 - The optimizer phase usually takes at least 20 minutes, so end-to-end pipeline runtime may be longer.
+
+## Docker
+
+The repository includes a Docker setup for running the Streamlit application in a reproducible containerized environment.
+
+### Included Docker Files
+
+- `Dockerfile`
+  Builds a Python 3.11 slim image, installs system and Python dependencies, copies the project, exposes port `8501`, and launches the entrypoint script.
+- `docker-compose.yml`
+  Starts the application container, maps port `8501`, mounts local `data/` and `outputs/` into the container, and sets `PYTHONPATH=/app`.
+- `docker-entrypoint.sh`
+  Checks whether the required Streamlit artifacts are already present in `outputs/tables/`. If any are missing, it runs `python -m src.pipeline_run` before starting Streamlit.
+- `.dockerignore`
+  Prevents unnecessary local files and large parquet artifacts from being copied into the Docker build context.
+
+### Docker Behavior
+
+- The container serves the Streamlit app on port `8501`.
+- Local `data/` is mounted to `/app/data` inside the container.
+- Local `outputs/` is mounted to `/app/outputs` inside the container.
+- This means datasets and generated artifacts remain on your machine and persist across container restarts.
+- If all 9 required app artifacts already exist, Docker skips the pipeline and starts the dashboard immediately.
+- If artifacts are missing, Docker runs the full optimization pipeline first. This can take 30 to 40 minutes depending on the machine and data size.
+
+### Run With Docker Compose
+
+```bash
+docker compose up --build
+```
+
+If your environment uses the legacy Compose command, you can also run:
+
+```bash
+docker-compose up --build
+```
+
+### Docker Prerequisites
+
+- Docker Desktop or a compatible Docker Engine installation
+- Required parquet datasets placed in `data/`
+- Enough time and memory for the optimization pipeline if artifacts are not already present
+
+### Recommended Docker Usage
+
+- If you already generated the artifacts from notebook `02` or `python -m src.pipeline_run`, Docker will launch the app quickly.
+- If you want a clean enterprise demo flow, pre-generate the artifacts first, then start the container so the app opens immediately.
 
 ## Continuous Integration (CI)
 
