@@ -149,6 +149,8 @@ Replay is important because a policy can look attractive in the proxy objective 
 
 This replay step is the main guardrail of the project.
 
+
+
 ## Monte Carlo Uncertainty Validation
 
 In addition to historical replay, the app includes a Monte Carlo module to stress-test deployed inventory policies under demand uncertainty.
@@ -172,8 +174,6 @@ The module reports risk and service outcomes such as:
 To make uncertainty explicit, the simulation also reports 95% confidence intervals (CI95) for the main aggregate metrics.
 
 This produces a practical uncertainty check before interpreting a recommendation as robust.
-
-Replay results are evaluated at two levels: for each warehouse-product pair, and then aggregated by warehouse. This makes it possible to compare baseline and deployed performance both for individual items and for the warehouse as a whole.
 
 ## Deployment Logic
 
@@ -272,4 +272,5 @@ The current system is intentionally focused, but there are three natural extensi
 - an advanced mode with sliders in Streamlit, so users can tune service and cost preferences based on their own operational priorities
 - more adaptive production-rate logic, so production recommendations can react more flexibly to changing inventory and demand conditions
 - direct import-export optimization between warehouses inside the main policy, instead of keeping sourcing suggestions as a separate layer
+
 

@@ -2,30 +2,40 @@ from __future__ import annotations
 
 import json
 import random
+import sys
+from html import escape
 from pathlib import Path
 
+import folium
 import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+import streamlit.components.v1 as components
+
+# --- SYSTEM PATH SETUP ---
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 # --- PROJECT IMPORTS ---
-from src.metrics import run_inventory_monte_carlo
-from src.backtest import (
+from src.metrics import ( # noqa: E402
+    run_inventory_monte_carlo
+)
+
+from src.backtest import ( # noqa: E402
     build_policy_frame_from_panel,
     simulate_inventory_path,
 )
-from src.data_loading import load_parquet_dataset
-from src.demo_helpers import plot_policy_comparison, selector_options
-from src.preprocessing import build_pair_level_panel, clean_daily_demand, normalize_policy_config
+from src.data_loading import load_parquet_dataset # noqa: E402
+from src.demo_helpers import plot_policy_comparison, selector_options # noqa: E402
+from src.preprocessing import build_pair_level_panel, clean_daily_demand, normalize_policy_config # noqa: E402
 
 # --- GLOBAL SETTINGS ---
 random.seed(42)
 np.random.seed(42)
 
 
-# --- SYSTEM PATH SETUP ---
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
 OUTPUT_TABLE_DIR = PROJECT_ROOT / "outputs" / "tables"
 OUTPUT_OPTIMIZATION_DIR = PROJECT_ROOT / "outputs" / "optimization"
 SAVED_DAILY_DEMAND_PATH = OUTPUT_TABLE_DIR / "daily_demand_clean.parquet"
@@ -257,6 +267,213 @@ def plot_cost_component_comparison(
         yaxis_title="Cost (€)",
     )
     return fig
+
+
+@st.cache_data
+def build_warehouse_network_map_html(
+    warehouses_df: pd.DataFrame,
+    distances_df: pd.DataFrame,
+) -> str:
+    """Build a warehouse network map HTML fragment for Streamlit embedding."""
+    warehouses = warehouses_df.copy()
+    warehouses["lat"] = pd.to_numeric(warehouses.get("lat"), errors="coerce")
+    warehouses["lon"] = pd.to_numeric(warehouses.get("lon"), errors="coerce")
+    warehouses = warehouses.loc[warehouses["lat"].notna() & warehouses["lon"].notna()].copy()
+
+    if warehouses.empty:
+        return ""
+
+    lat_min = float(warehouses["lat"].min())
+    lat_max = float(warehouses["lat"].max())
+    lon_min = float(warehouses["lon"].min())
+    lon_max = float(warehouses["lon"].max())
+    lat_pad = max((lat_max - lat_min) * 0.18, 0.4)
+    lon_pad = max((lon_max - lon_min) * 0.14, 0.5)
+    center_lat = float(warehouses["lat"].mean())
+    center_lon = float(warehouses["lon"].mean())
+    warehouse_map = folium.Map(
+        location=[center_lat, center_lon],
+        zoom_start=6,
+        tiles="CartoDB positron",
+        zoom_control=False,
+        scrollWheelZoom=False,
+    )
+    warehouse_map.fit_bounds(
+        [
+            [lat_min - lat_pad, lon_min - lon_pad],
+            [lat_max + lat_pad, lon_max + lon_pad],
+        ]
+    )
+
+    size_color = {
+        "S": "#8FBDEB",
+        "M": "#B99BE6",
+        "L": "#E89CB5",
+    }
+    size_defaults = {
+        "S": 46,
+        "M": 52,
+        "L": 58,
+    }
+    size_metric = pd.to_numeric(warehouses.get("floor_area_m2"), errors="coerce")
+    if size_metric.isna().all():
+        size_metric = pd.to_numeric(warehouses.get("max_storage_units"), errors="coerce")
+    metric_min = float(size_metric.min()) if size_metric.notna().any() else np.nan
+    metric_max = float(size_metric.max()) if size_metric.notna().any() else np.nan
+    warehouse_coords = warehouses.set_index("warehouse_id")[["lat", "lon"]].to_dict("index")
+
+    drawn_pairs: set[tuple[str, str]] = set()
+    for _, row in distances_df.iterrows():
+        w_from = str(row.get("from_warehouse_id", ""))
+        w_to = str(row.get("to_warehouse_id", ""))
+        pair_key = tuple(sorted((w_from, w_to)))
+        if not w_from or not w_to or w_from == w_to or pair_key in drawn_pairs:
+            continue
+        if w_from not in warehouse_coords or w_to not in warehouse_coords:
+            continue
+        drawn_pairs.add(pair_key)
+
+        tooltip_text = (
+            f"{w_from} ↔ {w_to} | "
+            f"{float(row.get('distance_km', 0.0)):.1f} km | "
+            f"Lead time: {int(float(row.get('lead_time_days', 0.0)))} days"
+        )
+        folium.PolyLine(
+            locations=[
+                [warehouse_coords[w_from]["lat"], warehouse_coords[w_from]["lon"]],
+                [warehouse_coords[w_to]["lat"], warehouse_coords[w_to]["lon"]],
+            ],
+            color="#B6BFCC",
+            weight=3,
+            opacity=0.48,
+            tooltip=tooltip_text,
+        ).add_to(warehouse_map)
+
+    for _, row in warehouses.iterrows():
+        warehouse_id = str(row.get("warehouse_id", ""))
+        size_class = str(row.get("size_class", ""))
+        marker_color = size_color.get(size_class, "#1f77b4")
+        marker_size_metric = pd.to_numeric(pd.Series([row.get("floor_area_m2")]), errors="coerce").iloc[0]
+        if pd.isna(marker_size_metric):
+            marker_size_metric = pd.to_numeric(pd.Series([row.get("max_storage_units")]), errors="coerce").iloc[0]
+        if pd.notna(marker_size_metric) and np.isfinite(metric_min) and np.isfinite(metric_max):
+            if metric_max > metric_min:
+                scale = (float(marker_size_metric) - metric_min) / (metric_max - metric_min)
+            else:
+                scale = 0.5
+            marker_size = int(round(42 + scale * 20))
+        else:
+            marker_size = size_defaults.get(size_class, 50)
+        font_size = max(int(marker_size * 0.33), 14)
+        icon_anchor = marker_size // 2
+
+        icon_html = f"""
+        <div style="
+            width: {marker_size}px;
+            height: {marker_size}px;
+            border-radius: 50%;
+            background: {marker_color};
+            box-shadow: 0 8px 20px rgba(148, 163, 184, 0.32);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #ffffff;
+            font-size: {font_size}px;
+            font-weight: 800;
+            font-family: Arial, sans-serif;
+            line-height: 1;
+        ">{escape(warehouse_id)}</div>
+        """
+        folium.Marker(
+            location=[float(row["lat"]), float(row["lon"])],
+            tooltip=f"{warehouse_id} | Size {size_class}",
+            popup=(
+                f"{escape(warehouse_id)} - {escape(str(row.get('city', 'Unknown city')))} "
+                f"({escape(str(row.get('region', 'Unknown region')))})<br>"
+                f"Size: {escape(size_class)}"
+            ),
+            icon=folium.DivIcon(
+                html=icon_html,
+                icon_size=(marker_size, marker_size),
+                icon_anchor=(icon_anchor, icon_anchor),
+            ),
+        ).add_to(warehouse_map)
+
+    return warehouse_map.get_root().render()
+
+
+def display_home_page(
+    *,
+    accepted_pairs: int,
+    retained_pairs: int,
+    baseline_replay_total: float | None,
+    deployed_replay_total: float | None,
+    warehouses_df: pd.DataFrame,
+    distances_df: pd.DataFrame,
+) -> None:
+    """Render the landing page."""
+    st.title("Inventory Policy Explorer")
+    st.markdown(
+        (
+            "<div style='font-size:1.35rem;font-style:italic;color:#4b5563;"
+            "margin-top:-0.35rem;margin-bottom:0.5rem;'>"
+            "Right Stock, Right Time, Better Production."
+            "</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+    st.markdown(
+        (
+            "<div style='font-size:1.05rem;font-weight:700;letter-spacing:0.04em;"
+            "text-transform:uppercase;color:#111827;margin-bottom:1.5rem;'>"
+            "Mixed Integer Linear Programming Policy Suggester"
+            "</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+
+    map_html = build_warehouse_network_map_html(warehouses_df, distances_df)
+    stats_c1, stats_c2 = st.columns(2)
+    stats_c1.markdown(
+        (
+            "<div style='padding:0.5rem 0 1rem 0;'>"
+            "<div style='font-size:0.95rem;font-weight:700;color:#6d28d9;'>"
+            "Baseline Retained"
+            "</div>"
+            f"<div style='font-size:4rem;font-weight:800;line-height:1;color:#111827;'>{retained_pairs}</div>"
+            "</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+    stats_c2.markdown(
+        (
+            "<div style='padding:0.5rem 0 1rem 0;'>"
+            "<div style='font-size:0.95rem;font-weight:700;color:#15803d;'>"
+            "Policy Accepted"
+            "</div>"
+            f"<div style='font-size:4rem;font-weight:800;line-height:1;color:#111827;'>{accepted_pairs}</div>"
+            "</div>"
+        ),
+        unsafe_allow_html=True,
+    )
+    if baseline_replay_total is not None and deployed_replay_total is not None:
+        replay_delta_pct = (
+            ((float(deployed_replay_total) - float(baseline_replay_total)) / float(baseline_replay_total)) * 100
+            if float(baseline_replay_total) > 0
+            else 0.0
+        )
+        replay_c1, replay_c2 = st.columns(2)
+        replay_c1.metric("Baseline Replay Cost (€)", f"€{float(baseline_replay_total):,.0f}")
+        replay_c2.metric(
+            "Deployed Replay Cost (€)",
+            f"€{float(deployed_replay_total):,.0f}",
+            delta=f"{replay_delta_pct:+.1f}%",
+            delta_color="inverse",
+        )
+    if map_html:
+        components.html(map_html, height=560)
+    else:
+        st.warning("Warehouse coordinates are missing, so the network map cannot be displayed.")
 
 
 def display_warehouse_summary(warehouse_id: str, warehouse_summary: dict[str, object]) -> None:
@@ -915,19 +1132,12 @@ default_replay_n_jobs = 1
 replay_n_jobs = default_replay_n_jobs
 active_demand = data["demand"]
 
-# --- SIDEBAR: OPERATOR CONTROLS ---
-st.sidebar.title("Operator Controls")
+# --- SIDEBAR: PAGE NAVIGATION ---
+st.sidebar.title("Navigation")
+page = st.sidebar.radio("Page", ["Home", "Explorer"], index=0)
 
 panel_for_selection = data["panel"]
-st.sidebar.subheader("Pair Selection")
 warehouses, _ = selector_options(panel_for_selection)
-sel_wh = st.sidebar.selectbox("Warehouse", warehouses)
-sku_options = sorted(
-    panel_for_selection.loc[
-        panel_for_selection["warehouse_id"] == sel_wh, "sku_id"
-    ].dropna().unique().tolist()
-)
-sel_sku = st.sidebar.selectbox("SKU", ["Summary", *sku_options])
 
 default_target_sl = float(selected_policy_config.get("target_service_level", 0.98))
 default_stockout_p = float(selected_policy_config.get("stockout_penalty_multiplier", 10.0))
@@ -954,7 +1164,6 @@ milp_horizon_days = default_milp_horizon_days
 milp_time_limit = default_milp_time_limit
 target_service_level_for_solver: float | None = default_target_sl
 
-st.sidebar.markdown("---")
 if not SAVED_DEPLOYED_RECS_PATH.exists():
     st.error(
         f"Precomputed recommendations file not found: {SAVED_DEPLOYED_RECS_PATH}"
@@ -967,20 +1176,6 @@ suggested_recs = (
     else load_saved_deployed_recommendations()
 )
 deployed_recs = load_saved_deployed_recommendations()
-st.sidebar.subheader("Computed Parameters")
-st.sidebar.caption("Policy engine: Integrated MILP")
-st.sidebar.caption(f"Service-level constraint: {'on' if target_service_level_for_solver is not None else 'off'}")
-st.sidebar.caption(f"Target service level: {target_sl:.3f}")
-st.sidebar.caption(f"Stockout penalty: {stockout_p:.1f}")
-st.sidebar.caption(f"Holding rate/day: {hold_rate:.4f}")
-st.sidebar.caption(f"Fixed transfer cost: {fixed_transfer_cost:.1f}")
-st.sidebar.caption(f"Variable cost per ton-km: {variable_cost_km:.2f}")
-st.sidebar.caption(f"Minimum transfer qty: {minimum_transfer_qty:.1f}")
-st.sidebar.caption(f"Isolation penalty: {isolation_penalty:.2f}")
-st.sidebar.caption(f"Lead-time normalizer days: {lead_time_normalizer_days:.1f}")
-st.sidebar.caption(f"Distance normalizer km: {distance_normalizer_km:.1f}")
-st.sidebar.caption(f"MILP horizon days: {milp_horizon_days}")
-st.sidebar.caption(f"MILP time limit (sec): {milp_time_limit:.1f}")
 
 full_panel_suggested = data["panel"].merge(
     suggested_recs,
@@ -998,8 +1193,60 @@ if full_panel_suggested.empty or full_panel_deployed.empty:
     st.error("No recommendation pairs found after merging selected mode output with policy inputs.")
     st.stop()
 
-# --- MAIN DASHBOARD LAYOUT ---
+retained_mask_all = full_panel_deployed["deployment_status"].astype(str).eq("baseline_retained")
+accepted_pairs_total = int((~retained_mask_all).sum())
+retained_pairs_total = int(retained_mask_all.sum())
+home_baseline_replay_total: float | None = None
+home_deployed_replay_total: float | None = None
+if SAVED_WAREHOUSE_SUMMARY_PATH.exists():
+    home_summary_df = load_saved_warehouse_summary()
+    if not home_summary_df.empty:
+        home_baseline_replay_total = float(
+            pd.to_numeric(home_summary_df.get("baseline_replay_total"), errors="coerce").fillna(0.0).sum()
+        )
+        home_deployed_replay_total = float(
+            pd.to_numeric(home_summary_df.get("deployed_replay_total"), errors="coerce").fillna(0.0).sum()
+        )
 
+if page == "Home":
+    display_home_page(
+        accepted_pairs=accepted_pairs_total,
+        retained_pairs=retained_pairs_total,
+        baseline_replay_total=home_baseline_replay_total,
+        deployed_replay_total=home_deployed_replay_total,
+        warehouses_df=data["warehouses"],
+        distances_df=data["distances"],
+    )
+    st.sidebar.caption("Open `Explorer` to inspect a warehouse or warehouse-SKU pair.")
+    st.stop()
+
+# --- SIDEBAR: OPERATOR CONTROLS ---
+st.sidebar.markdown("---")
+st.sidebar.title("Operator Controls")
+st.sidebar.subheader("Pair Selection")
+sel_wh = st.sidebar.selectbox("Warehouse", warehouses)
+sku_options = sorted(
+    panel_for_selection.loc[
+        panel_for_selection["warehouse_id"] == sel_wh, "sku_id"
+    ].dropna().unique().tolist()
+)
+sel_sku = st.sidebar.selectbox("SKU", ["Summary", *sku_options])
+st.sidebar.subheader("Computed Parameters")
+st.sidebar.caption("Policy engine: Integrated MILP")
+st.sidebar.caption(f"Service-level constraint: {'on' if target_service_level_for_solver is not None else 'off'}")
+st.sidebar.caption(f"Target service level: {target_sl:.3f}")
+st.sidebar.caption(f"Stockout penalty: {stockout_p:.1f}")
+st.sidebar.caption(f"Holding rate/day: {hold_rate:.4f}")
+st.sidebar.caption(f"Fixed transfer cost: {fixed_transfer_cost:.1f}")
+st.sidebar.caption(f"Variable cost per ton-km: {variable_cost_km:.2f}")
+st.sidebar.caption(f"Minimum transfer qty: {minimum_transfer_qty:.1f}")
+st.sidebar.caption(f"Isolation penalty: {isolation_penalty:.2f}")
+st.sidebar.caption(f"Lead-time normalizer days: {lead_time_normalizer_days:.1f}")
+st.sidebar.caption(f"Distance normalizer km: {distance_normalizer_km:.1f}")
+st.sidebar.caption(f"MILP horizon days: {milp_horizon_days}")
+st.sidebar.caption(f"MILP time limit (sec): {milp_time_limit:.1f}")
+
+# --- MAIN DASHBOARD LAYOUT ---
 st.title("Inventory Policy Explorer")
 summary_view = str(sel_sku) == "Summary"
 if summary_view:
@@ -1384,9 +1631,6 @@ else:
         demand_multiplier=(1.0 + demand_shock),
     )
 
-    mc_summary = mc_result["daily_summary"]
-    mc_x_axis, mc_x_title = _build_future_axis(pair_history, mc_days)
-
     with mc_c2:
         metric_cols = st.columns(3)
         metric_cols[0].metric(
@@ -1415,16 +1659,6 @@ else:
             st.warning("Moderate risk: stockouts are plausible in this horizon. Review the safety stock and lead-time exposure.")
         else:
             st.success("Contained risk: the deployed policy absorbs most sampled demand paths in this horizon.")
-
-        inventory_fig = plot_monte_carlo_inventory_forecast(
-            mc_summary,
-            mc_x_axis,
-            reorder_point_units=deployed_rop,
-            title="Projected Inventory Uncertainty",
-        )
-        inventory_fig.update_xaxes(title_text=mc_x_title)
-        st.plotly_chart(inventory_fig, width="stretch")
-        st.caption("Green band = 80% interval. Green line = median projected inventory.")
 
         st.divider()
 
