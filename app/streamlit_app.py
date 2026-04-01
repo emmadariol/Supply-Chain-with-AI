@@ -13,12 +13,12 @@ import plotly.graph_objects as go
 import streamlit as st
 import streamlit.components.v1 as components
 
-# --- SYSTEM PATH SETUP ---
+#  SYSTEM PATH SETUP 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-# --- PROJECT IMPORTS ---
+#  PROJECT IMPORTS 
 from src.metrics import ( # noqa: E402
     run_inventory_monte_carlo
 )
@@ -31,7 +31,7 @@ from src.data_loading import load_parquet_dataset # noqa: E402
 from src.demo_helpers import plot_policy_comparison, selector_options # noqa: E402
 from src.preprocessing import build_pair_level_panel, clean_daily_demand, normalize_policy_config # noqa: E402
 
-# --- GLOBAL SETTINGS ---
+#  GLOBAL SETTINGS 
 random.seed(42)
 np.random.seed(42)
 
@@ -65,10 +65,10 @@ DEFAULT_PRECOMPUTED_MILP_CONFIG = {
 }
 
 
-# --- PAGE CONFIG ---
+#  PAGE CONFIG 
 st.set_page_config(page_title="Policy Explorer", layout="wide")
 
-# --- DATA UTILITIES (The "Tidy" Logic) ---
+#  DATA UTILITIES
 
 def _row_scalar(row: pd.Series, key: str, default=np.nan):
     """Return a scalar value from a row even when duplicate labels yield a Series."""
@@ -92,7 +92,7 @@ def _row_float(row: pd.Series, key: str, default: float = 0.0) -> float:
     coerced = pd.to_numeric(pd.Series([value]), errors="coerce").fillna(default).iloc[0]
     return float(coerced)
 
-# --- DATA CACHING ---
+#  DATA CACHING 
 
 @st.cache_data
 def load_project_data(prefer_saved_artifacts: bool = True):
@@ -192,7 +192,7 @@ def load_saved_warehouse_top_pairs() -> pd.DataFrame:
     return pd.read_parquet(SAVED_WAREHOUSE_TOP_PAIRS_PATH)
 
 
-# --- VISUALIZATION HELPERS ---
+#  VISUALIZATION HELPERS 
 
 def plot_cost_breakdown(
     row: pd.Series,
@@ -1114,7 +1114,7 @@ def build_policy_frame(
     }
     return pd.DataFrame([policy_row])
 
-# --- APP EXECUTION ---
+#  APP EXECUTION 
 
 try:
     selected_policy_config = load_saved_selected_policy_config()
@@ -1123,16 +1123,12 @@ except Exception as e:
     st.error(f"Data Load Error: {e}")
     st.stop()
 
-#
-# Keep Streamlit app single-process: ProcessPool workers on macOS spawn child
-# interpreters that import this script outside Streamlit runtime, triggering
-# "missing ScriptRunContext" warnings/noise.
-# Parallel CPU replay remains available in notebooks/CLI pipelines.
+
 default_replay_n_jobs = 1
 replay_n_jobs = default_replay_n_jobs
 active_demand = data["demand"]
 
-# --- SIDEBAR: PAGE NAVIGATION ---
+#  SIDEBAR: PAGE NAVIGATION 
 st.sidebar.title("Navigation")
 page = st.sidebar.radio("Page", ["Home", "Explorer"], index=0)
 
@@ -1220,7 +1216,7 @@ if page == "Home":
     st.sidebar.caption("Open `Explorer` to inspect a warehouse or warehouse-SKU pair.")
     st.stop()
 
-# --- SIDEBAR: OPERATOR CONTROLS ---
+#  SIDEBAR: OPERATOR CONTROLS 
 st.sidebar.markdown("---")
 st.sidebar.title("Operator Controls")
 st.sidebar.subheader("Pair Selection")
@@ -1246,7 +1242,7 @@ st.sidebar.caption(f"Distance normalizer km: {distance_normalizer_km:.1f}")
 st.sidebar.caption(f"MILP horizon days: {milp_horizon_days}")
 st.sidebar.caption(f"MILP time limit (sec): {milp_time_limit:.1f}")
 
-# --- MAIN DASHBOARD LAYOUT ---
+#  DASHBOARD LAYOUT 
 st.title("Inventory Policy Explorer")
 summary_view = str(sel_sku) == "Summary"
 if summary_view:
@@ -1649,6 +1645,12 @@ else:
             "Expected Unmet Qty",
             f"{mc_result['expected_unmet_qty']:.1f}",
             help="Average total unmet demand over the forecast horizon.",
+        )
+        ci_col, _, _ = st.columns(3)
+        ci_col.metric(
+            "Total Demand CI95",
+            f"{mc_result['expected_total_demand_ci95_low']:.1f} - {mc_result['expected_total_demand_ci95_high']:.1f}",
+            help="95% interval across simulated total demand over the forecast horizon.",
         )
 
         st.caption(f"Demand model: {resolved_sampling_label}.")

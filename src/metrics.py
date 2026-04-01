@@ -272,6 +272,14 @@ def _coerce_nonnegative_array(
     return numeric.clip(lower=0.0).to_numpy(dtype=float)
 
 
+def _ci95_bounds(values: np.ndarray) -> tuple[float, float]:
+    """Return percentile-based 95% interval bounds for a 1D numeric array."""
+    arr = np.asarray(values, dtype=float)
+    if arr.size == 0:
+        return 0.0, 0.0
+    return float(np.percentile(arr, 2.5)), float(np.percentile(arr, 97.5))
+
+
 def _build_bootstrap_demand_paths(
     demand_history: np.ndarray,
     *,
@@ -425,6 +433,11 @@ def run_inventory_monte_carlo(
     fill_rate_by_path = 1.0 - unmet_share_by_path
     path_stockout = stockout_flags.any(axis=1)
     cumulative_stockout = np.maximum.accumulate(stockout_flags, axis=1)
+    total_orders_by_path = order_flags.sum(axis=1).astype(float)
+    fill_rate_ci95 = _ci95_bounds(fill_rate_by_path)
+    unmet_qty_ci95 = _ci95_bounds(total_unmet_by_path)
+    total_demand_ci95 = _ci95_bounds(total_demand_by_path)
+    replenishment_orders_ci95 = _ci95_bounds(total_orders_by_path)
 
     daily_summary = pd.DataFrame(
         {
@@ -445,9 +458,17 @@ def run_inventory_monte_carlo(
     return {
         "stockout_probability": float(path_stockout.mean()),
         "fill_rate_mean": float(fill_rate_by_path.mean()),
+        "fill_rate_ci95_low": fill_rate_ci95[0],
+        "fill_rate_ci95_high": fill_rate_ci95[1],
         "expected_unmet_qty": float(total_unmet_by_path.mean()),
+        "expected_unmet_qty_ci95_low": unmet_qty_ci95[0],
+        "expected_unmet_qty_ci95_high": unmet_qty_ci95[1],
         "expected_total_demand": float(total_demand_by_path.mean()),
-        "average_replenishment_orders": float(order_flags.sum(axis=1).mean()),
+        "expected_total_demand_ci95_low": total_demand_ci95[0],
+        "expected_total_demand_ci95_high": total_demand_ci95[1],
+        "average_replenishment_orders": float(total_orders_by_path.mean()),
+        "average_replenishment_orders_ci95_low": replenishment_orders_ci95[0],
+        "average_replenishment_orders_ci95_high": replenishment_orders_ci95[1],
         "terminal_inventory_median": float(np.percentile(inventory_paths[:, -1], 50)),
         "terminal_inventory_p10": float(np.percentile(inventory_paths[:, -1], 10)),
         "terminal_inventory_p90": float(np.percentile(inventory_paths[:, -1], 90)),
