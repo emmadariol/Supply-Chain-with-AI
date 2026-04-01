@@ -1,0 +1,16 @@
+version: '3.8'
+
+services:
+  supply-chain-app:
+    build: .
+    image: supply-chain-ai:latest
+    ports:
+      - "8501:8501"
+    volumes:
+      # Mount local data and outputs to ensure persistence and privacy
+      - ./data:/app/data
+      - ./outputs:/app/outputs
+    environment:
+      - PYTHONPATH=/app
+    stdin_open: true
+    tty: true
